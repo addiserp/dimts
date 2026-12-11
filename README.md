@@ -1,0 +1,138 @@
+# Dimts
+
+Dimts (ድምጽ, "voice") is a calling app for Ethiopian languages. Two people talk, both approve the recording after the call, and approved recordings become speech data that can be licensed to AI companies. Speakers share what a buyer pays, 50/50, and cash out to telebirr.
+
+This repository is the **local test build**: the server runs on a laptop, and the Android phones connect to it over the same Wi-Fi. No internet is needed during a test.
+
+```
+ Phone A ──Wi-Fi──┐                     ┌── Admin console (laptop browser)
+                  ├── Dimts server ─────┤
+ Phone B ──Wi-Fi──┘   (laptop, :8080)   └── data/  recordings, database
+ Phone A ◄────── call audio, phone to phone over Wi-Fi (WebRTC) ──────► Phone B
+```
+
+| Folder | What it is |
+| --- | --- |
+| `server/` | Node.js server: accounts, consent records, call matching and signaling, uploads, quality check, dataset, buyer licensing, wallet, telebirr payouts, admin console |
+| `app/` | Android app (Capacitor). The screens are in `app/www/`, the Android project in `app/android/` |
+| `.github/workflows/android-apk.yml` | Builds the installable APK on every push to `main` |
+
+## How a call works
+
+1. A speaker taps **Find someone to talk to** (or calls a friend by username). The server matches two people who chose the same language. Both accept.
+2. The phones connect to each other directly over the Wi-Fi. **Each phone records only its own speaker.**
+3. When the call ends, both see **Approve this call for licensing?** Each decision is saved as a consent record (time, form version, screen version, device).
+4. If either speaker declines, the recording is deleted from both phones and never sent.
+5. If both approve, each phone uploads its own track to the server. Until then the recording stays on the phone.
+6. The server checks the call: length, loudness, how much of each track is speech. Each track is converted to 16 kHz mono WAV, the delivery format buyers expect.
+7. Accepted calls wait for a buyer. In the admin console you license a batch to a buyer (a test action). Both speakers are paid 50/50 of the per-hour rate.
+8. Speakers cash out to telebirr from the Wallet tab (minimum ETB 200).
+
+## Run a test
+
+### 1. Start the server on the laptop
+
+Needs [Node.js 22.13 or newer](https://nodejs.org). ffmpeg is optional but recommended: with it, the quality check analyses the audio and makes the WAV files.
+
+```bash
+cd server
+npm install
+npm start
+```
+
+It prints the address to type into the phones, for example:
+
+```
+Dimts server on port 8080
+  Phones: enter one of these addresses in the app → 192.168.1.20:8080
+  Admin console: http://localhost:8080/admin  (PIN 1234, change with ADMIN_PIN)
+```
+
+**Windows:** when the firewall asks, allow Node.js on **private networks**, or the phones cannot connect.
+Use a Wi-Fi network without "client isolation" (guest networks often block phones from reaching each other). A home router or a phone hotspot that the laptop and both phones join works well.
+
+### 2. Install the app on two Android phones
+
+Download the APK from this repository's **Releases** page (or from the latest run under **Actions → Build Android APK → Artifacts**), copy it to each phone and open it. Allow "Install unknown apps" when asked. Android 8.0 or newer.
+
+### 3. Test
+
+1. Open Dimts on each phone and enter the server address.
+2. Create an account on each phone (use different phone numbers), and accept the consent form.
+3. Put the phones in separate rooms. On both, choose the same language and tap **Find someone to talk to**, then **Accept**.
+4. Talk for at least the minimum length (1 minute in this test build), then **End call**.
+5. Approve on both phones. Watch the call appear in the admin console with both recordings; you can play them there.
+6. In the admin console, **License a batch** for that language. Both phones show the payment.
+7. On a phone, open **Wallet** and send the money to telebirr (simulated unless you configure the real gateway).
+8. Try a call where one person declines: it is deleted on both sides.
+
+Recordings are saved in `server/data/recordings/<call id>/`, and the database in `server/data/dimts.db`.
+
+## Settings
+
+Set these as environment variables before `npm start`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PORT` | `8080` | Server port |
+| `ADMIN_PIN` | `1234` | PIN for the admin console. Change it. |
+| `MIN_CALL_SEC` | `60` | Minimum paid call length. Use `600` (10 minutes) for the real rule. |
+| `MAX_CALL_SEC` | `7200` | Calls end automatically after this |
+| `MIN_WITHDRAW_ETB` | `200` | Minimum telebirr cash-out |
+| `DATA_DIR` | `server/data` | Where recordings and the database are kept |
+| `TELEBIRR_MODE` | `simulator` | `simulator` or `telebirr` |
+
+Per-language pay rates (ETB per accepted hour, both speakers together) are in `server/src/config.js`.
+
+## telebirr
+
+Speakers are paid with a **business-to-customer transfer** from the Dimts merchant account to their telebirr number.
+
+- **`simulator` (default):** a withdrawal completes after a moment with a `SIM…` reference. Use this for local tests.
+- **`telebirr`:** `server/src/telebirr.js` gets a fabric token and sends an RSA-signed request, following the pattern in telebirr's public mini app documentation. The B2C transfer endpoint and its field names are **not** in the public documentation. Before going live, get Ethio telecom's B2C documentation and credentials, then confirm the endpoint and `biz_content` fields in `payout()`.
+
+```
+TELEBIRR_MODE=telebirr
+TELEBIRR_BASE_URL=          # gateway URL from Ethio telecom
+TELEBIRR_FABRIC_APP_ID=
+TELEBIRR_APP_SECRET=
+TELEBIRR_MERCHANT_APP_ID=
+TELEBIRR_SHORT_CODE=
+TELEBIRR_PRIVATE_KEY_PATH=  # your RSA private key (PEM), public key registered with telebirr
+TELEBIRR_PUBLIC_KEY_PATH=   # telebirr's public key, to verify notifications
+TELEBIRR_PAYOUT_PATH=       # B2C endpoint path
+TELEBIRR_NOTIFY_URL=        # https://<your server>/api/telebirr/notify
+TELEBIRR_SIGN_PADDING=pss   # or pkcs1, whichever Ethio telecom's sample code uses
+```
+
+If a transfer fails, the amount goes back to the speaker's wallet automatically.
+
+## Build the APK yourself
+
+GitHub Actions builds it on every push to `main`. To build on your own computer you need Node.js 24, JDK 21 and the Android SDK (Android Studio installs it):
+
+```bash
+cd app
+npm install
+npx cap sync android
+cd android && ./gradlew assembleDebug
+# → app/android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+You can also try the app in a desktop browser while the server runs: open `http://localhost:8080/app/`.
+
+## Tests
+
+```bash
+cd server && npm test
+```
+
+Runs two simulated phones through registration, matching, a call, both approving, upload, quality check, a declined call, a too-short call, licensing, 50/50 payment and a telebirr withdrawal.
+
+## Not in this test build yet
+
+- **Personal data removal** (beeping out names and numbers) needs Amharic and Oromo speech recognition. It is marked for manual review in the quality check.
+- **Calls only work on the same Wi-Fi.** Calls over mobile data need a TURN server and a server reachable from the internet.
+- **The consent form is a draft** until a lawyer in Ethiopia has reviewed it and it is translated into Amharic and Afaan Oromo.
+- **The APK is a debug build**, signed with a debug key. A Play Store release needs a release signing key.
+- The admin console's **License a batch** is a stand-in for a real buyer order.

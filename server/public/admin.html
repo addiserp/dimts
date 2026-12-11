@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dimts console</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#eef0f3,#0c1016);--ink:light-dark(#141a22,#e8ecf1);--muted:light-dark(#667080,#95a0ae);--card:light-dark(#fff,#161d27);--line:light-dark(#e3e7ec,#273140);--band:#121821;--teal:#0f8b8d;--green:#14995a;--red:#c9372a;--amber:#a86f00;--soft:light-dark(#f3f5f8,#1d2633)}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 Inter,system-ui,sans-serif}
+header{background:var(--band);color:#fff;padding:12px 20px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+header b{font-size:18px;margin-right:auto}
+.badge{font-size:12px;padding:3px 9px;border-radius:99px;background:#ffffff1f}
+main{max-width:1300px;margin:0 auto;padding:16px;display:grid;gap:14px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
+.tile{background:var(--card);border-radius:12px;padding:12px}.tile b{display:block;font-size:24px}.tile span{color:var(--muted);font-size:12.5px}
+.card{background:var(--card);border-radius:12px;padding:14px;overflow-x:auto}
+h2{font-size:15px;margin:0 0 10px}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600;white-space:nowrap}
+.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.st{font-size:11.5px;padding:2px 8px;border-radius:6px;font-weight:600;white-space:nowrap;background:var(--soft)}
+.s-live,.s-matching,.s-ringing{background:#fde6e2;color:#b23a26}.s-awaiting,.s-uploading,.s-in_review,.s-pending{background:#fff3d6;color:#8a5d00}.s-in_dataset{background:#e3f1f1;color:#0b6466}.s-licensed,.s-completed,.s-approved{background:#e5f5ec;color:#0f7a47}.s-declined,.s-rejected,.s-failed{background:#fde8e6;color:#a8261b}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px}
+@media(max-width:900px){.two{grid-template-columns:minmax(0,1fr)}}
+audio{height:32px;width:220px;max-width:100%}
+details summary{cursor:pointer;color:var(--teal)}
+.qc{margin:6px 0 0;padding-left:18px;font-size:12.5px}.qc .ok{color:var(--green)}.qc .bad{color:var(--red)}
+form.lic{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;align-items:end}
+label{font-size:12px;color:var(--muted);display:block}
+input,select,button{font:inherit;padding:8px 10px;border-radius:8px;border:1.5px solid var(--line);background:var(--card);color:inherit;width:100%;min-height:38px}
+button{background:var(--teal);color:#fff;border:0;font-weight:650;cursor:pointer}
+.muted{color:var(--muted)}.msg{font-size:13px;margin-top:8px}
+.bar{height:10px;background:var(--soft);border-radius:5px;overflow:hidden}.bar div{height:100%;background:var(--teal)}
+#login{max-width:340px;margin:12vh auto;background:var(--card);padding:20px;border-radius:14px;display:grid;gap:10px}
+</style>
+</head>
+<body>
+<header><b>Dimts console</b><span class="badge" id="tb"></span><span class="badge" id="ff"></span><span class="badge" id="upd"></span></header>
+<form id="login" hidden><h2>Admin PIN</h2><input id="pin" type="password" inputmode="numeric" autocomplete="current-password"><button>Open console</button><div class="msg" id="lmsg"></div></form>
+<main id="main" hidden>
+  <div class="tiles" id="tiles"></div>
+  <div class="two">
+    <div class="card"><h2>Online now</h2><div id="online"></div></div>
+    <div class="card"><h2>Dataset hours by language</h2><div id="hours"></div></div>
+  </div>
+  <div class="card"><h2>Calls</h2><div id="calls"></div></div>
+  <div class="card"><h2>License a batch to a buyer (test)</h2>
+    <form class="lic" id="lic">
+      <div><label for="lb">Buyer</label><input id="lb" value="Test buyer"></div>
+      <div><label for="ll">Language</label><select id="ll"></select></div>
+      <div><label for="lr">Speaker pay per hour (ETB, both together)</label><input id="lr" inputmode="decimal"></div>
+      <div><label for="lm">Max hours (blank = all waiting)</label><input id="lm" inputmode="decimal"></div>
+      <div><label><input type="checkbox" id="lx" style="width:auto;min-height:0"> Exclusive</label></div>
+      <div><button>License and pay speakers</button></div>
+    </form><div class="msg" id="licmsg"></div>
+    <div id="licenses" style="margin-top:10px"></div></div>
+  <div class="two">
+    <div class="card"><h2>Consent records (append-only)</h2><div id="consent"></div></div>
+    <div class="card"><h2>telebirr withdrawals</h2><div id="wd"></div></div>
+  </div>
+  <div class="card"><h2>Speakers</h2><div id="users"></div></div>
+</main>
+<script>
+{
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const etb=n=>'ETB '+Number(n||0).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+const dur=s=>`${Math.floor((s||0)/60)}:${String(Math.round((s||0)%60)).padStart(2,'0')}`;
+const tm=t=>t?new Date(t).toLocaleString('en-GB',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',second:'2-digit'}):'';
+const st=s=>`<span class="st s-${esc(s)}">${esc(String(s).replace('_',' '))}</span>`;
+let pin='';try{pin=sessionStorage.getItem('dimtsPin')||''}catch(e){}
+const last={};
+function put(id,html){if(last[id]!==html){last[id]=html;$(id).innerHTML=html}}
+async function api(url,opt={}){const r=await fetch(url,{...opt,headers:{'Content-Type':'application/json','X-Admin-Pin':pin,...(opt.headers||{})}});const j=await r.json();if(!r.ok)throw Object.assign(new Error(j.error||r.status),{code:r.status});return j}
+async function load(){
+  let d;try{d=await api('/api/admin/overview')}catch(e){if(e.code===401){$('main').hidden=true;$('login').hidden=false;return}$('upd').textContent='Server not reachable';return}
+  $('login').hidden=true;$('main').hidden=false;
+  $('tb').textContent='telebirr: '+d.telebirr.mode+(d.telebirr.ready?'':' (not configured)');
+  $('ff').textContent=d.ffmpeg?'ffmpeg: audio checks on':'ffmpeg missing: size checks only';
+  $('upd').textContent='Updated '+new Date().toLocaleTimeString();
+  const hrs=d.hours.reduce((a,h)=>a+h.hours,0),wait=d.hours.filter(h=>h.status==='in_dataset').reduce((a,h)=>a+h.hours,0);
+  const paid=d.licenses.reduce((a,l)=>a+l.speakers_paid,0);
+  put('tiles',[[d.users.length,'speakers registered'],[d.online.length,'online now'],[d.calls.filter(c=>c.status==='live').length,'live calls'],[(hrs*60).toFixed(1)+' min','in dataset'],[(wait*60).toFixed(1)+' min','waiting for buyer'],[etb(paid),'paid to speakers']].map(([v,l])=>`<div class="tile"><b>${esc(v)}</b><span>${l}</span></div>`).join(''));
+  put('online',d.online.length?`<table>${d.online.map(o=>`<tr><td>${esc(o.name)}</td><td>${o.queued?'waiting for a '+esc(o.queued)+' match':'idle'}</td></tr>`).join('')}</table>`:'<div class="muted">Nobody is connected. Open the app on a phone on the same Wi-Fi.</div>');
+  const byL={};d.hours.forEach(h=>{byL[h.language]=(byL[h.language]||0)+h.hours});const mx=Math.max(1/60,...Object.values(byL));
+  put('hours',Object.keys(byL).length?Object.entries(byL).map(([l,h])=>`<div style="display:grid;grid-template-columns:110px 1fr 80px;gap:8px;align-items:center;margin:5px 0"><span>${esc(l)}</span><div class="bar"><div style="width:${h/mx*100}%"></div></div><span class="num">${(h*60).toFixed(1)} min</span></div>`).join(''):'<div class="muted">No accepted calls yet.</div>');
+  put('calls',d.calls.length?`<table><tr><th>Call</th><th>Speakers</th><th>Language</th><th>Started</th><th class="num">Length</th><th>Status</th><th>Recordings and quality check</th></tr>${d.calls.map(c=>`<tr><td>${esc(c.id)}<div class="muted">${esc(c.mode)}</div></td><td>${esc(c.a_name)}<br>${esc(c.b_name)}</td><td>${esc(c.language)}</td><td>${tm(c.started_at||c.created_at)}</td><td class="num">${dur(c.duration_sec)}</td><td>${st(c.status)}${c.end_reason?`<div class="muted">${esc(c.end_reason)}</div>`:''}</td>
+   <td>${c.recordings.map(r=>`<div style="margin-bottom:4px"><span class="muted">${esc(r.speaker)} · ${(r.bytes/1024).toFixed(0)} KB</span><br><audio controls preload="none" src="/api/admin/recordings/${encodeURIComponent(r.id)}/audio?pin=${encodeURIComponent(pin)}${r.has_wav?'&wav=1':''}"></audio></div>`).join('')}
+   ${c.qc?`<details><summary>${c.qc.pass?'Passed':'Failed'} quality check</summary><ul class="qc">${c.qc.checks.map(k=>`<li class="${k.pass?'ok':'bad'}">${k.pass?'✓':'✗'} ${esc(k.name)}</li>`).join('')}</ul></details>`:''}</td></tr>`).join('')}</table>`:'<div class="muted">No calls yet.</div>');
+  if(!$('ll').options.length){$('ll').innerHTML=Object.keys(d.payRates).map(l=>`<option>${esc(l)}</option>`).join('');$('lr').value=d.payRates[$('ll').value];$('ll').onchange=()=>{$('lr').value=d.payRates[$('ll').value]}}
+  put('licenses',d.licenses.length?`<table><tr><th>License</th><th>Buyer</th><th>Language</th><th class="num">Calls</th><th class="num">Hours</th><th class="num">Rate/h</th><th class="num">Paid to speakers</th><th>When</th></tr>${d.licenses.map(l=>`<tr><td>${esc(l.id)}</td><td>${esc(l.buyer)}${l.exclusive?' (exclusive)':''}</td><td>${esc(l.language)}</td><td class="num">${l.call_count}</td><td class="num">${l.hours.toFixed(2)}</td><td class="num">${etb(l.rate_per_hour)}</td><td class="num">${etb(l.speakers_paid)}</td><td>${tm(l.created_at)}</td></tr>`).join('')}</table>`:'');
+  put('consent',d.consent.length?`<table><tr><th>Record</th><th>Call</th><th>Speaker</th><th>Decision</th><th>Time</th><th>Form / screen</th></tr>${d.consent.map(r=>`<tr><td>${esc(r.id)}</td><td>${esc(r.call_id)}</td><td>${esc(r.name)}</td><td>${st(r.decision)}</td><td>${tm(r.at)}</td><td>${esc(r.form_version)} / ${esc(r.screen_version)}</td></tr>`).join('')}</table>`:'<div class="muted">Written when each speaker approves or declines.</div>');
+  put('wd',d.withdrawals.length?`<table><tr><th>ID</th><th>Speaker</th><th class="num">Amount</th><th>telebirr</th><th>Status</th><th>Ref</th></tr>${d.withdrawals.map(w=>`<tr><td>${esc(w.id)}</td><td>${esc(w.name)}</td><td class="num">${etb(w.amount)}</td><td>${esc(w.phone)}</td><td>${st(w.status)}${w.error?`<div class="muted">${esc(w.error)}</div>`:''}</td><td>${esc(w.provider_ref)}</td></tr>`).join('')}</table>`:'<div class="muted">No withdrawals yet.</div>');
+  put('users',d.users.length?`<table><tr><th>Name</th><th>Username</th><th>Phone</th><th>Language</th><th>Dialect / region</th><th>Age</th><th>Gender</th><th>Consent</th><th class="num">Balance</th></tr>${d.users.map(u=>`<tr><td>${esc(u.name)}</td><td>${esc(u.username)}</td><td>${esc(u.phone)}</td><td>${esc(u.language)}</td><td>${esc(u.dialect)} · ${esc(u.region)}</td><td>${esc(u.age_range)}</td><td>${esc(u.gender)}</td><td>${esc(u.consent_version)}</td><td class="num">${etb(u.balance)}</td></tr>`).join('')}</table>`:'<div class="muted">No speakers yet.</div>');
+}
+$('login').onsubmit=e=>{e.preventDefault();pin=$('pin').value;try{sessionStorage.setItem('dimtsPin',pin)}catch(x){}load()};
+$('lic').onsubmit=async e=>{e.preventDefault();$('licmsg').textContent='Licensing…';
+  try{const r=await api('/api/admin/licenses',{method:'POST',body:JSON.stringify({buyer:$('lb').value,language:$('ll').value,ratePerHour:Number($('lr').value),maxHours:Number($('lm').value)||undefined,exclusive:$('lx').checked})});
+    $('licmsg').textContent=`${r.id}: ${r.calls} calls, ${(r.hours*60).toFixed(1)} min, ${etb(r.speakersPaid)} paid to speakers.`;load()}catch(x){$('licmsg').textContent=x.message}};
+load();setInterval(load,3000);
+}
+</script>
+</body>
+</html>
