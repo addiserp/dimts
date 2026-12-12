@@ -249,7 +249,7 @@ function profile() {
     <div style="height:10px"></div><button class="btn b-gh">Save</button></form>
   <div class="card"><h3>Consent</h3><div class="sub">You accepted consent form ${esc(u.consentVersion)} in ${esc(CL()[u.consentLanguage]?.name || u.consentLanguage || 'English')}.</div><details style="margin-top:8px"><summary>Read the form</summary><div class="consent" style="margin-top:8px">${consentHTML(u.consentLanguage || 'English')}</div></details></div>
   <div class="card"><div class="row"><div><b>Server</b><div class="sub">${esc(S.server)}</div></div><button class="btn b-gh" id="srv" style="width:auto;padding:0 14px">Change</button></div>
-    <label class="check" style="margin-top:12px"><input type="checkbox" id="fr" ${store.get('forceRelay', false) ? 'checked' : ''}> <span>Always send call audio through the server <span class="sub">(try this if you can't hear each other)</span></span></label></div>
+    <label class="check" style="margin-top:12px"><input type="checkbox" id="fr" ${store.get('forceRelay', false) ? 'checked' : ''}> <span>Always send call audio through the server <span class="sub">(skips the direct connection; calls start faster on networks where phones cannot reach each other)</span></span></label></div>
   <button class="btn b-no" id="lo">Sign out</button></div>`, true);
   bindChips($('tp'), S.profTopics, 8);
   $('pf').onsubmit = async e => { e.preventDefault(); if (S.profTopics.length < 2) return toast('Choose at least 2 topics', true); try { const r = await api('PUT', '/api/me', { language: $('lg').value, dialect: $('dl').value, region: $('rg').value, ageRange: $('ag').value, gender: $('gd').value, about: $('ab').value, personality: $('ps').value, style: $('sy').value, topics: S.profTopics }); S.user = r.user; store.set('user', r.user); toast('Saved'); } catch (x) { toast(x.message, true); } };
@@ -271,7 +271,11 @@ function connectWs() {
   S.ws = ws;
   ws.onopen = async () => { S.wsOk = true; if (['home', 'history', 'wallet'].includes(S.screen)) { await refresh(); rerenderTab(); } };
   ws.onclose = ev => { if (S.ws !== ws) return; S.wsOk = false; if (ev.code === 4001) return logout(true); if (S.call && S.call.pc) toast('Lost connection to the server', true); wsRetry = setTimeout(connectWs, 2500); };
-  ws.onmessage = ev => { let m; try { m = JSON.parse(ev.data); } catch { return; } onMsg(m); };
+  ws.binaryType = 'arraybuffer';
+  ws.onmessage = ev => {
+    if (ev.data instanceof ArrayBuffer) { const c = S.call; if (c && c.play) { c.wsRecv = (c.wsRecv || 0) + ev.data.byteLength; c.play.port.postMessage(mulawDecode(new Uint8Array(ev.data))); } return; }
+    let m; try { m = JSON.parse(ev.data); } catch { return; } onMsg(m);
+  };
 }
 const wsSend = m => { if (S.ws && S.ws.readyState === 1) S.ws.send(JSON.stringify(m)); else toast('Not connected to the server yet', true); };
 setInterval(() => { if (S.ws && S.ws.readyState === 1) S.ws.send('{"t":"ping"}'); }, 20000);
@@ -288,6 +292,7 @@ async function onMsg(m) {
     case 'cancelled': ringStop(); if (S.call?.id === m.callId) { cleanupCall(); releaseMic(); S.call = null; toast({ declined: 'The other person declined', not_accepted: 'Match expired', no_answer: 'No answer', disconnected: 'The other person disconnected', hangup: 'Call cancelled' }[m.reason] || 'Call cancelled', true); await refresh(); home(); } break;
     case 'connect': ringStop(); await startCall(m); break;
     case 'signal': await onSignal(m); break;
+    case 'ws-audio': if (S.call?.id === m.callId) await startWsAudio(S.call); break;
     case 'started': if (S.call?.id === m.callId) { S.call.startedAt = Date.now(); S.call.minSec = m.minCallSec; startRecording(); } break;
     case 'ended': await onEnded(m); break;
     case 'decision': if (S.pending[m.callId]) { S.pending[m.callId].peerDecision = m.decision; if (S.screen === 'post') postScreen(m.callId); } break;
@@ -357,8 +362,9 @@ async function startCall(m) {
   // STUN/TURN from the server: needed when the phones are not on the same Wi-Fi (harmless on a LAN)
   const iceServers = await (c.ice || fetchIce());
   if (S.call !== c) return; // call ended while we were getting ready
-  const relayOnly = store.get('forceRelay', false) && iceServers.some(x => [].concat(x.urls).some(u => /^turns?:/.test(u)));
-  const pc = new RTCPeerConnection({ iceServers, iceTransportPolicy: relayOnly ? 'relay' : 'all' });
+  if (c.wsAudio) { c.speaker = true; native('start', { speaker: true }); callScreen(); return; } // already switched to audio through the server
+  // hidden test switch: dimts.debugNoDirect makes the direct connection fail, to exercise the fallback
+  const pc = new RTCPeerConnection({ iceServers: store.get('debugNoDirect', false) ? [] : iceServers, iceTransportPolicy: store.get('debugNoDirect', false) ? 'relay' : 'all' });
   c.pc = pc; c.sentMedia = false; c.iceServers = iceServers;
   stream.getTracks().forEach(t => pc.addTrack(t, stream));
   pc.ontrack = e => {
@@ -369,12 +375,16 @@ async function startCall(m) {
   pc.onicecandidate = e => { if (e.candidate) wsSend({ t: 'signal', callId: c.id, data: { cand: e.candidate } }); };
   pc.onconnectionstatechange = () => {
     netLine(c);
+    if (c.wsAudio) return;
     if (pc.connectionState === 'connected' && !c.sentMedia) { c.sentMedia = true; wsSend({ t: 'media', callId: c.id }); setTimeout(() => sendDiag(c, 'connected+8s'), 8000); }
-    if (pc.connectionState === 'failed') { sendDiag(c, 'failed'); toast(iceServers.length > 1 ? 'Audio connection failed' : 'Audio could not connect. Over the internet the server needs a TURN relay (see README).', true); wsSend({ t: 'hangup', callId: c.id }); }
+    if (pc.connectionState === 'failed' && !c.sentMedia) { sendDiag(c, 'failed'); wsSend({ t: 'fallback', callId: c.id, reason: 'direct connection failed' }); }
   };
   pc.oniceconnectionstatechange = () => netLine(c);
   c.speaker = true; native('start', { speaker: true });
   callScreen();
+  // if the phones cannot connect directly within a few seconds, send the audio through the server instead
+  c.fbTimer = setTimeout(() => { if (S.call === c && !c.sentMedia && !c.wsAudio) { sendDiag(c, 'direct-failed-6s'); wsSend({ t: 'fallback', callId: c.id, reason: 'no direct connection after 6 s' }); } }, 6000);
+  if (store.get('forceRelay', false)) wsSend({ t: 'fallback', callId: c.id, reason: 'speaker setting' });
   if (c.initiator) { const o = await pc.createOffer(); await pc.setLocalDescription(o); wsSend({ t: 'signal', callId: c.id, data: { sdp: pc.localDescription } }); }
   // messages that arrived from the other phone before we were ready
   c.ready = true;
@@ -400,8 +410,55 @@ async function applySignal(c, d) {
     }
   } catch (e) { console.error(e); c.sigError = String(e && e.message || e); }
 }
+/* ---------- call audio through the server (fallback) ----------
+   16 kHz mono, 20 ms frames, G.711 mu-law (8 bits per sample, about 128 kbit/s each way) over the app's WebSocket */
+const WORKLET = `
+class Cap extends AudioWorkletProcessor { constructor(){ super(); this.b = new Float32Array(320); this.n = 0; }
+  process(inp){ const ch = inp[0] && inp[0][0]; if (ch) for (let i = 0; i < ch.length; i++) { this.b[this.n++] = ch[i]; if (this.n === 320) { this.port.postMessage(this.b.slice(0)); this.n = 0; } } return true; } }
+class Play extends AudioWorkletProcessor { constructor(){ super(); this.q = []; this.cur = null; this.pos = 0; this.on = false;
+    this.port.onmessage = e => { this.q.push(e.data); if (this.q.length > 25) this.q.splice(0, this.q.length - 8); }; }
+  process(_, out){ const o = out[0][0]; if (!this.on) { if (this.q.length < 3) { o.fill(0); return true; } this.on = true; }
+    for (let i = 0; i < o.length; i++) { if (!this.cur || this.pos >= this.cur.length) { this.cur = this.q.shift(); this.pos = 0; if (!this.cur) { o.fill(0, i); this.on = false; return true; } } o[i] = this.cur[this.pos++]; }
+    return true; } }
+registerProcessor('dimts-cap', Cap); registerProcessor('dimts-play', Play);`;
+function mulawEncode(f) {
+  const out = new Uint8Array(f.length);
+  for (let i = 0; i < f.length; i++) {
+    let x = Math.max(-1, Math.min(1, f[i])) * 32767, sign = x < 0 ? 0x80 : 0; if (sign) x = -x; x = Math.min(x + 132, 32635);
+    let exp = 7; for (let m = 0x4000; (x & m) === 0 && exp > 0; m >>= 1) exp--;
+    out[i] = ~(sign | (exp << 4) | ((x >> (exp + 3)) & 0x0f)) & 0xff;
+  }
+  return out;
+}
+function mulawDecode(u) {
+  const out = new Float32Array(u.length);
+  for (let i = 0; i < u.length; i++) { const v = ~u[i] & 0xff, sign = v & 0x80, exp = (v >> 4) & 7, man = v & 0x0f; let x = ((man << 3) + 132) << exp; x -= 132; out[i] = (sign ? -x : x) / 32768; }
+  return out;
+}
+async function startWsAudio(c) {
+  if (!c || c.wsAudio) return; c.wsAudio = true; clearTimeout(c.fbTimer);
+  try { c.pc && c.pc.close(); } catch {} c.pc = null; $('remote').srcObject = null;
+  try {
+    const stream = await getMic();
+    const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 }); c.wsCtx = ctx;
+    try { await ctx.resume(); } catch {}
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' })));
+    const cap = new AudioWorkletNode(ctx, 'dimts-cap'), mute = ctx.createGain(); mute.gain.value = 0;
+    ctx.createMediaStreamSource(stream).connect(cap); cap.connect(mute); mute.connect(ctx.destination);
+    cap.port.onmessage = e => { if (S.call === c && S.ws && S.ws.readyState === 1 && S.ws.bufferedAmount < 64000) { const b = mulawEncode(e.data); c.wsSent = (c.wsSent || 0) + b.length; S.ws.send(b); } };
+    const play = new AudioWorkletNode(ctx, 'dimts-play', { outputChannelCount: [1] }), an = ctx.createAnalyser(); an.fftSize = 256;
+    play.connect(an); an.connect(ctx.destination); c.play = play;
+    const buf = new Uint8Array(an.frequencyBinCount);
+    const loop = () => { if (S.call !== c) return; an.getByteTimeDomainData(buf); let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128)); c.remoteLevel = Math.max((c.remoteLevel || 0) * 0.9, peak); const bar = $('rl'); if (bar) bar.style.width = Math.min(100, peak * 2) + '%'; requestAnimationFrame(loop); };
+    requestAnimationFrame(loop);
+    c.path = 'through the server'; netLine(c);
+    if (!c.sentMedia) { c.sentMedia = true; wsSend({ t: 'media', callId: c.id }); setTimeout(() => sendDiag(c, 'server-audio+8s'), 8000); }
+  } catch (e) { c.sigError = 'server audio: ' + (e && e.message || e); toast('Could not start call audio on this phone', true); sendDiag(c, 'server-audio-failed'); }
+}
+
 /* what the connection is doing, shown on the call screen and sent to the server for troubleshooting */
 async function stats(c) {
+  if (c.wsAudio) return { conn: 'server-audio', path: 'through the server', sentBytes: c.wsSent || 0, recvBytes: c.wsRecv || 0, remoteLevel: c.remoteLevel || 0, loudspeaker: c.speaker, native: isNative(), sigError: c.sigError || null, iceServers: (c.iceServers || []).length };
   const out = { conn: c.pc?.connectionState, ice: c.pc?.iceConnectionState, signaling: c.pc?.signalingState, iceServers: (c.iceServers || []).length, relays: (c.iceServers || []).filter(x => [].concat(x.urls).some(u => /^turns?:/.test(u))).length, relayOnly: store.get('forceRelay', false), playError: c.playError || null, sigError: c.sigError || null, remoteLevel: c.remoteLevel || 0, loudspeaker: c.speaker, native: isNative() };
   try {
     const st = await c.pc.getStats(); const byId = {}; st.forEach(r => byId[r.id] = r);
@@ -417,12 +474,13 @@ async function stats(c) {
   return out;
 }
 async function sendDiag(c, stage) {
-  if (!c || !c.pc) return;
+  if (!c || (!c.pc && !c.wsAudio)) return;
   const d = await stats(c); d.stage = stage; c.lastDiag = d;
   try { await api('POST', `/api/calls/${encodeURIComponent(c.id)}/diag`, d); } catch {}
 }
 function netLine(c) {
   const el = $('net'); if (!el || S.call !== c) return;
+  if (c.wsAudio) { el.textContent = 'Connected · through the server'; return; }
   const st = c.pc?.connectionState;
   el.textContent = st === 'connected' ? `Connected${c.path ? ' · ' + c.path : ''}` : st === 'failed' ? 'Audio connection failed' : `Audio: ${st || 'starting'}…`;
 }
@@ -470,7 +528,7 @@ function callScreen() {
   const drawPrompt = () => { const box = $('pr'); if (!box) return; const q = c.prompts[c.pi % c.prompts.length];
     box.innerHTML = `<small>${esc(q.topic)} · idea ${c.pi % c.prompts.length + 1} of ${c.prompts.length}</small><p>${esc(q.text)}</p>${q.local ? `<p class="loc">${esc(q.local)}</p>` : ''}<button type="button" id="np">Next idea</button>`;
     $('np').onclick = () => { c.pi++; drawPrompt(); }; };
-  drawPrompt();
+  drawPrompt(); netLine(c);
   const spk = $('spk'); if (spk) spk.onclick = async () => { c.speaker = !c.speaker; spk.textContent = c.speaker ? 'Loudspeaker on' : 'Earpiece'; await native('setSpeaker', { on: c.speaker }); };
   $('hu').onclick = () => { if (S.call && S.call.startedAt && (Date.now() - S.call.startedAt) / 1000 < (S.call.minSec || 0) && !S.call.confirmEnd) { S.call.confirmEnd = true; $('mn').textContent = 'Shorter than the minimum: this call will not be paid. Tap End call again to end.'; return; } wsSend({ t: 'hangup', callId: c.id }); };
   clearInterval(tick);
@@ -498,6 +556,7 @@ function cleanupCall() {
   try { c.pc && c.pc.close(); } catch {} c.pc = null;
   try { c.meterCtx && c.meterCtx.close(); } catch {}
   try { c.remoteCtx && c.remoteCtx.close(); } catch {}
+  try { c.wsCtx && c.wsCtx.close(); } catch {} c.play = null; clearTimeout(c.fbTimer);
   native('stop');
   try { c.wakeLock && c.wakeLock.release(); } catch {}
   const a = $('remote'); a.srcObject = null;

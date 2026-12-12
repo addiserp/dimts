@@ -69,7 +69,9 @@ sudo ufw allow 3478/udp
 sudo ufw allow 49152:65535/udp
 ```
 
-**Call audio on the same Wi-Fi.** Phones first try to send audio straight to each other. Many routers block that ("client isolation"), so the server also runs a relay on the laptop (TURN, UDP port 3478) and the phones fall back to it automatically. The call screen shows which route is used: `host` is direct and `relay` goes through the laptop. If calls still have no sound, turn on **Profile → Always send call audio through the server** on both phones.
+**How call audio travels.** Phones first try to send audio straight to each other (WebRTC), using the laptop's TURN relay on UDP 3478 if needed. Many routers block phone-to-phone traffic ("client isolation"), and some block UDP to the laptop too. So if there is no direct connection after 6 seconds, both phones automatically send the audio **through the server**, over the same connection the app already uses (about 128 kbit/s each way). This works on any network where the app can reach the server, including through a Cloudflare tunnel. The call screen shows the route: `host` (direct), `relay` (laptop TURN) or `through the server`. **Profile → Always send call audio through the server** skips the 6-second wait.
+
+Each phone records its own microphone, whichever route the audio takes. With the loudspeaker on, some of the other person's voice can leak into the recording; the earpiece or headphones give cleaner tracks.
 
 ### 2. Install the app on two Android phones
 
@@ -105,7 +107,9 @@ It prints an address like `https://three-random-words.trycloudflare.com`. Type t
 - The quick-tunnel address changes every time you restart `cloudflared`. For a fixed address, create a named tunnel with a free Cloudflare account and your own domain.
 - The admin console is reachable through the tunnel too, so **set your own `ADMIN_PIN`**.
 
-### 2. Relay call audio: TURN
+### 2. Relay call audio: TURN (optional)
+
+Without anything else, calls over the internet fall back to sending audio through the server via the tunnel, which works but adds a little delay. A TURN relay lets phones exchange audio over a faster path.
 
 On the same Wi-Fi, phones talk directly. On different networks they first try to connect directly using STUN, which is on by default. Mobile networks often block that, so add a TURN relay. The server hands out relay credentials for each call; nothing changes in the app.
 
@@ -193,7 +197,8 @@ Each phone sends a connection report during and after every call. Open the call 
 | `connected · host` and bytes received | Direct Wi-Fi link works | — |
 | `connected · relay` and bytes received | Audio goes through the laptop relay | — |
 | `failed`, candidates `host,srflx`, `0 relay servers` | Phones cannot reach each other and no relay was offered | Update the server; make sure `call relay:` at start-up says `laptop relay` |
-| `failed` with relay servers offered | The relay port is blocked | Allow Node.js through the laptop firewall (UDP 3478 and high UDP ports) |
+| `failed` with relay servers offered | The relay port is blocked | Nothing to do: the call switches to audio through the server. To use the relay, open UDP 3478 and 49152–65535 on the laptop |
+| `server-audio` with bytes received | Audio went through the server | — |
 | `connected` but `received 0 KB` | Audio is not being sent | Check the microphone permission on the sending phone |
 
 ## Tests

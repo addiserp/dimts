@@ -373,7 +373,13 @@ wss.on('connection', (ws, req) => {
   ws.isAlive = true; ws.on('pong', () => { ws.isAlive = true; });
   ws.send(JSON.stringify({ t: 'hello', user: publicUser(u), online: sockets.size }));
 
-  ws.on('message', raw => {
+  ws.on('message', (raw, isBinary) => {
+    // call audio sent through the server (fallback when the phones cannot connect directly): pass it to the other phone
+    if (isBinary) {
+      const c = busy(u.id);
+      if (c && c.wsAudio) { const peer = sockets.get(c.a === u.id ? c.b : c.a); if (peer && peer.readyState === 1 && peer.bufferedAmount < 256e3) peer.send(raw, { binary: true }); }
+      return;
+    }
     let m; try { m = JSON.parse(raw); } catch { return; }
     const c = m.callId && live.get(m.callId);
     const party = c && (c.a === u.id || c.b === u.id);
@@ -416,6 +422,9 @@ wss.on('connection', (ws, req) => {
       case 'accept': if (party && !c.connected) { c.accepted.add(u.id); unqueue(u.id); if (c.accepted.size === 2) connect(c); else send(c.a === u.id ? c.b : c.a, { t: 'peer-accepted', callId: c.id }); } break;
       case 'reject': if (party && !c.connected) cancel(c, 'declined'); break;
       case 'signal': if (party) send(c.a === u.id ? c.b : c.a, { t: 'signal', callId: c.id, data: m.data }); break;
+      case 'fallback': // a phone could not connect directly: both switch to sending audio through the server
+        if (party && c.connected && !c.wsAudio && !c.startedMs) { c.wsAudio = true; c.media.clear(); [c.a, c.b].forEach(x => send(x, { t: 'ws-audio', callId: c.id })); console.log(`[call] ${c.id} audio through the server (${m.reason || 'fallback'})`); }
+        break;
       case 'media': // both sides report audio connected: the call clock starts
         if (party && c.connected && !c.startedMs) {
           c.media.add(u.id);
