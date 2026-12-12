@@ -9,6 +9,13 @@ const store = { get(k, d) { try { const v = localStorage.getItem('dimts.' + k); 
 
 const REGIONS = ['Addis Ababa', 'Afar', 'Amhara', 'Benishangul-Gumuz', 'Central Ethiopia', 'Dire Dawa', 'Gambela', 'Harari', 'Oromia', 'Sidama', 'Somali', 'South Ethiopia', 'South West Ethiopia', 'Tigray'];
 const AGES = ['18–24', '25–34', '35–44', '45–54', '55+'];
+// built-in copies of the profile options, used when the server does not send them (an older server version)
+const PROFILE_DEFAULTS = {
+  personalities: ['Outgoing', 'Reserved', 'In between'],
+  styles: ['Storyteller', 'Good listener', 'Asks questions', 'Makes people laugh'],
+  topics: ['Family & childhood', 'Village & countryside life', 'City life', 'Work & business', 'School & university', 'Faith & holidays', 'Food & cooking', 'Coffee & neighbours', 'Music & culture', 'Football & sport', 'Love & marriage', 'Travel & moving', 'Animals & farming', 'Health & daily life', 'Money & prices', 'Phones & technology', 'Funny stories', 'Dreams & plans']
+};
+const optList = k => (S.info && Array.isArray(S.info[k]) && S.info[k].length) ? S.info[k] : PROFILE_DEFAULTS[k];
 const STATUS = { awaiting: 'Your decision needed', uploading: 'Uploading', in_review: 'In review', in_dataset: 'Waiting for buyer', licensed: 'Paid', declined: 'Deleted', too_short: 'Too short', rejected: 'Did not pass check', live: 'Live', cancelled: 'Cancelled' };
 
 const S = {
@@ -135,12 +142,11 @@ function bindChips(box, picked, max) {
   });
 }
 function storyFields(d) {
-  const I = S.info || {};
   return `<label for="ab">About me <span class="sub">(shown only to people you are matched with)</span></label>
     <textarea id="ab" maxlength="400" placeholder="e.g. I grew up in Gondar, I drive a taxi in Addis and I love old Ethiopian music.">${esc(d.about || '')}</textarea>
-    <div class="two"><div><label for="ps" style="margin-top:0">Personality</label><select id="ps"><option value="">Choose</option>${opts(I.personalities || [], d.personality)}</select></div>
-    <div><label for="sy" style="margin-top:0">In a conversation I am a…</label><select id="sy"><option value="">Choose</option>${opts(I.styles || [], d.style)}</select></div></div>
-    <label>Topics I like to talk about <span class="sub">(choose 2 to 8)</span></label><div id="tp">${chipsHTML(I.topics || [], d.topics)}</div>`;
+    <div class="two"><div><label for="ps" style="margin-top:0">Personality</label><select id="ps"><option value="">Choose</option>${opts(optList('personalities'), d.personality)}</select></div>
+    <div><label for="sy" style="margin-top:0">In a conversation I am a…</label><select id="sy"><option value="">Choose</option>${opts(optList('styles'), d.style)}</select></div></div>
+    <label>Topics I like to talk about <span class="sub">(choose 2 to 8)</span></label><div id="tp">${chipsHTML(optList('topics'), d.topics)}</div>`;
 }
 function readStory(d) { d.about = $('ab').value.trim(); d.personality = $('ps').value; d.style = $('sy').value; }
 function storyScreen() {
