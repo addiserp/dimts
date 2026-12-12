@@ -36,7 +36,7 @@ button{background:var(--teal);color:#fff;border:0;font-weight:650;cursor:pointer
 </style>
 </head>
 <body>
-<header><b>Dimts console</b><span class="badge" id="tb"></span><span class="badge" id="ff"></span><span class="badge" id="upd"></span></header>
+<header><b>Dimts console</b><span class="badge" id="tb"></span><span class="badge" id="ff"></span><span class="badge" id="rly"></span><span class="badge" id="upd"></span></header>
 <form id="login" hidden><h2>Admin PIN</h2><input id="pin" type="password" inputmode="numeric" autocomplete="current-password"><button>Open console</button><div class="msg" id="lmsg"></div></form>
 <main id="main" hidden>
   <div class="tiles" id="tiles"></div>
@@ -77,6 +77,8 @@ async function load(){
   let d;try{d=await api('/api/admin/overview')}catch(e){if(e.code===401){$('main').hidden=true;$('login').hidden=false;return}$('upd').textContent='Server not reachable';return}
   $('login').hidden=true;$('main').hidden=false;
   $('tb').textContent='telebirr: '+d.telebirr.mode+(d.telebirr.ready?'':' (not configured)');
+  $('rly').textContent=!d.relay?'Call relay: old server running, restart it':d.relay.running?`Call relay: laptop ${(d.relay.addresses||[]).join(', ')} UDP ${d.relay.port}`:'Call relay: not running ('+d.relay.reason+')';
+  $('rly').style.background=d.relay&&d.relay.running?'#14995a':'#c9372a';
   $('ff').textContent=d.ffmpeg?'ffmpeg: audio checks on':'ffmpeg missing: size checks only';
   $('upd').textContent='Updated '+new Date().toLocaleTimeString();
   const hrs=d.hours.reduce((a,h)=>a+h.hours,0),wait=d.hours.filter(h=>h.status==='in_dataset').reduce((a,h)=>a+h.hours,0);

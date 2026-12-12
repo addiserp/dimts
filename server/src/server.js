@@ -191,14 +191,18 @@ async function runQc(callId) {
 /* ---------------- call audio routes: STUN / TURN for calls over the internet ---------------- */
 function iceMode() { const I = config.ice; return (I.cfTurnKeyId && I.cfTurnApiToken ? 'cloudflare-turn' : I.turnUrls.length ? 'turn' : 'stun-only') + (lanTurn ? ' + laptop relay' : ''); }
 // relay on the laptop itself (TURN over UDP), used on the local network
-let lanTurn = null;
+let lanTurn = null, lanTurnInfo = { running: false, reason: 'off (LAN_TURN=0)' };
+const lanIPv4 = () => Object.values(os.networkInterfaces()).flat().filter(i => i && i.family === 'IPv4' && !i.internal).map(i => i.address);
 const lanTurnCred = { username: 'dimts', credential: crypto.randomBytes(12).toString('hex') };
 function startLanTurn() {
   if (!config.ice.lanTurn) return;
+  // listen on the laptop's IPv4 network addresses only (binding every IPv6/virtual adapter can fail on Windows)
+  const ips = [...new Set([...lanIPv4(), '127.0.0.1', ...(config.ice.lanTurnAddress ? [config.ice.lanTurnAddress] : [])])];
   try {
-    lanTurn = new Turn({ listeningPort: config.ice.lanTurnPort, authMech: 'long-term', realm: 'dimts', credentials: { [lanTurnCred.username]: lanTurnCred.credential }, debugLevel: 'OFF', log: () => {} });
+    lanTurn = new Turn({ listeningPort: config.ice.lanTurnPort, listeningIps: ips, authMech: 'long-term', realm: 'dimts', credentials: { [lanTurnCred.username]: lanTurnCred.credential }, debugLevel: 'OFF', log: () => {} });
     lanTurn.start();
-  } catch (e) { console.warn('Laptop relay not started:', e.message); lanTurn = null; }
+    lanTurnInfo = { running: true, port: config.ice.lanTurnPort, addresses: ips.filter(i => i !== '127.0.0.1') };
+  } catch (e) { console.warn('Laptop relay not started:', e.message); lanTurn = null; lanTurnInfo = { running: false, reason: e.message }; }
 }
 app.get('/api/ice', h(async (req, res) => {
   auth(req);
@@ -214,7 +218,8 @@ app.get('/api/ice', h(async (req, res) => {
   } else if (I.turnUrls.length) servers.push({ urls: I.turnUrls, username: I.turnUsername, credential: I.turnCredential });
   // the address this phone used to reach us is the one it can reach the laptop relay on
   const local = String(req.socket.localAddress || '').replace(/^::ffff:/, '');
-  const relayHost = config.ice.lanTurnAddress || (local && !/^(127\.|::1$)/.test(local) ? local : '');
+  // phones that came through a tunnel arrive on 127.0.0.1; offer the first network address then (useful if they are on the laptop's Wi-Fi)
+  const relayHost = config.ice.lanTurnAddress || (local && !/^(127\.|::1$)/.test(local) ? local : (lanIPv4()[0] || ''));
   if (lanTurn && relayHost) servers.push({ urls: [`turn:${relayHost}:${config.ice.lanTurnPort}?transport=udp`], ...lanTurnCred });
   res.json({ iceServers: servers, mode: iceMode() });
 }));
@@ -271,7 +276,7 @@ app.get('/api/admin/overview', h(async (req, res) => {
     recordings: all(`SELECT id, user_id, mime, bytes, wav_path IS NOT NULL AS has_wav FROM recordings WHERE call_id=?`, c.id).map(r => ({ ...r, speaker: nameOf(r.user_id) })),
     diag: all(`SELECT user_id, stage, json, at FROM call_diag WHERE call_id=? ORDER BY id`, c.id).map(d => ({ ...JSON.parse(d.json), who: nameOf(d.user_id).split(' ')[0], stage: d.stage, at: d.at })) }));
   res.json({
-    telebirr: telebirr.describe(), ffmpeg: await ffmpegAvailable(), minCallSec: config.minCallSec,
+    telebirr: telebirr.describe(), ffmpeg: await ffmpegAvailable(), minCallSec: config.minCallSec, relay: { ...lanTurnInfo, mode: iceMode() },
     online: [...sockets.keys()].map(id => ({ id, name: nameOf(id), queued: [...queue.entries()].find(([, v]) => v.includes(id))?.[0] || null })),
     users: all(`SELECT id, name, username, phone, language, dialect, region, age_range, gender, about, personality, style, topics, consent_version, consent_language, created_at FROM users ORDER BY created_at DESC`).map(u => ({ ...u, topics: topicsOf(u), balance: balance(u.id) })),
     calls,
@@ -444,6 +449,7 @@ export function start(port = config.port) {
     console.log(`  Phones: enter one of these addresses in the app → ${ips.map(ip => `${ip}:${server.address().port}`).join(', ') || '(no LAN address found)'}`);
     console.log(`  Admin console: http://localhost:${server.address().port}/admin  (PIN ${config.adminPin === '1234' ? '1234, change with ADMIN_PIN' : 'from ADMIN_PIN'})`);
     console.log(`  telebirr: ${telebirr.describe().mode} · call relay: ${iceMode()} · minimum call ${config.minCallSec}s`);
+    console.log(lanTurnInfo.running ? `  Laptop call relay: UDP ${lanTurnInfo.port} on ${lanTurnInfo.addresses.join(', ') || 'localhost'}` : `  Laptop call relay NOT running: ${lanTurnInfo.reason}`);
     res(server);
   }));
 }

@@ -61,6 +61,14 @@ Dimts server on port 8080
 **Windows:** when the firewall asks, allow Node.js on **private networks**, or the phones cannot connect. The server also runs a small audio relay on UDP port 3478 (see below), which this same permission covers.
 Use a Wi-Fi network without "client isolation" (guest networks often block phones from reaching each other). A home router or a phone hotspot that the laptop and both phones join works well.
 
+**Ubuntu/Linux:** if the firewall is on (`sudo ufw status` says `active`), open the server and relay ports:
+
+```bash
+sudo ufw allow 8080/tcp
+sudo ufw allow 3478/udp
+sudo ufw allow 49152:65535/udp
+```
+
 **Call audio on the same Wi-Fi.** Phones first try to send audio straight to each other. Many routers block that ("client isolation"), so the server also runs a relay on the laptop (TURN, UDP port 3478) and the phones fall back to it automatically. The call screen shows which route is used: `host` is direct and `relay` goes through the laptop. If calls still have no sound, turn on **Profile → Always send call audio through the server** on both phones.
 
 ### 2. Install the app on two Android phones
