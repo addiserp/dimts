@@ -58,8 +58,10 @@ Dimts server on port 8080
   Admin console: http://localhost:8080/admin  (PIN 1234, change with ADMIN_PIN)
 ```
 
-**Windows:** when the firewall asks, allow Node.js on **private networks**, or the phones cannot connect.
+**Windows:** when the firewall asks, allow Node.js on **private networks**, or the phones cannot connect. The server also runs a small audio relay on UDP port 3478 (see below), which this same permission covers.
 Use a Wi-Fi network without "client isolation" (guest networks often block phones from reaching each other). A home router or a phone hotspot that the laptop and both phones join works well.
+
+**Call audio on the same Wi-Fi.** Phones first try to send audio straight to each other. Many routers block that ("client isolation"), so the server also runs a relay on the laptop (TURN, UDP port 3478) and the phones fall back to it automatically. The call screen shows which route is used: `host` is direct and `relay` goes through the laptop. If calls still have no sound, turn on **Profile → Always send call audio through the server** on both phones.
 
 ### 2. Install the app on two Android phones
 
@@ -131,6 +133,9 @@ Set these as environment variables before `npm start`.
 | `CF_TURN_KEY_ID`, `CF_TURN_API_TOKEN` | none | Cloudflare TURN relay for calls over the internet |
 | `TURN_URLS`, `TURN_USERNAME`, `TURN_CREDENTIAL` | none | Any other TURN relay |
 | `STUN_URLS` | Cloudflare and Google STUN | Comma-separated STUN servers |
+| `LAN_TURN` | on | Set to `0` to turn off the relay on the laptop |
+| `LAN_TURN_PORT` | `3478` | UDP port of the laptop relay |
+| `LAN_TURN_ADDRESS` | detected | Address phones use for the laptop relay, if detection picks the wrong one |
 
 Per-language pay rates (ETB per accepted hour, both speakers together) are in `server/src/config.js`.
 
@@ -170,6 +175,18 @@ cd android && ./gradlew assembleDebug
 ```
 
 You can also try the app in a desktop browser while the server runs: open `http://localhost:8080/app/`.
+
+## Troubleshooting calls
+
+Each phone sends a connection report during and after every call. Open the call in the admin console and expand **Connection report**, or read the `[diag]` lines in the server window.
+
+| Report shows | Meaning | Fix |
+| --- | --- | --- |
+| `connected · host` and bytes received | Direct Wi-Fi link works | — |
+| `connected · relay` and bytes received | Audio goes through the laptop relay | — |
+| `failed`, candidates `host,srflx`, `0 relay servers` | Phones cannot reach each other and no relay was offered | Update the server; make sure `call relay:` at start-up says `laptop relay` |
+| `failed` with relay servers offered | The relay port is blocked | Allow Node.js through the laptop firewall (UDP 3478 and high UDP ports) |
+| `connected` but `received 0 KB` | Audio is not being sent | Check the microphone permission on the sending phone |
 
 ## Tests
 

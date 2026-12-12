@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { WebSocketServer } from 'ws';
+import Turn from 'node-turn';
 import { config } from './config.js';
 import { db, one, all, run, tx, now, nextId, balance } from './db.js';
 import * as telebirr from './telebirr.js';
@@ -152,7 +153,7 @@ app.post('/api/calls/:id/diag', h(async (req, res) => {
   if (!c || (c.a_user !== u.id && c.b_user !== u.id)) throw new HttpError(404, 'Call not found');
   const d = req.body || {}, json = JSON.stringify(d).slice(0, 4000);
   run(`INSERT INTO call_diag(call_id,user_id,stage,json,at) VALUES(?,?,?,?,?)`, c.id, u.id, String(d.stage || '').slice(0, 40), json, now());
-  console.log(`[diag] ${c.id} ${u.username} ${d.stage}: conn=${d.conn} ice=${d.ice} path=${d.path || '-'} sent=${d.sentBytes ?? '-'}B recv=${d.recvBytes ?? '-'}B hear=${d.remoteLevel ?? '-'} local=${d.localTypes || '-'} remote=${d.remoteTypes || '-'}${d.playError ? ' playError=' + d.playError : ''}${d.sigError ? ' sigError=' + d.sigError : ''}`);
+  console.log(`[diag] ${c.id} ${u.username} ${d.stage}: conn=${d.conn} ice=${d.ice} path=${d.path || '-'} relays=${d.iceServers ?? '-'} mdns=${d.mdns ?? '-'} sent=${d.sentBytes ?? '-'}B recv=${d.recvBytes ?? '-'}B hear=${d.remoteLevel ?? '-'} local=${d.localTypes || '-'} remote=${d.remoteTypes || '-'}${d.playError ? ' playError=' + d.playError : ''}${d.sigError ? ' sigError=' + d.sigError : ''}`);
   res.json({ ok: true });
 }));
 
@@ -188,7 +189,17 @@ async function runQc(callId) {
 }
 
 /* ---------------- call audio routes: STUN / TURN for calls over the internet ---------------- */
-function iceMode() { const I = config.ice; return I.cfTurnKeyId && I.cfTurnApiToken ? 'cloudflare-turn' : I.turnUrls.length ? 'turn' : 'stun-only'; }
+function iceMode() { const I = config.ice; return (I.cfTurnKeyId && I.cfTurnApiToken ? 'cloudflare-turn' : I.turnUrls.length ? 'turn' : 'stun-only') + (lanTurn ? ' + laptop relay' : ''); }
+// relay on the laptop itself (TURN over UDP), used on the local network
+let lanTurn = null;
+const lanTurnCred = { username: 'dimts', credential: crypto.randomBytes(12).toString('hex') };
+function startLanTurn() {
+  if (!config.ice.lanTurn) return;
+  try {
+    lanTurn = new Turn({ listeningPort: config.ice.lanTurnPort, authMech: 'long-term', realm: 'dimts', credentials: { [lanTurnCred.username]: lanTurnCred.credential }, debugLevel: 'OFF', log: () => {} });
+    lanTurn.start();
+  } catch (e) { console.warn('Laptop relay not started:', e.message); lanTurn = null; }
+}
 app.get('/api/ice', h(async (req, res) => {
   auth(req);
   const I = config.ice, servers = [];
@@ -201,6 +212,10 @@ app.get('/api/ice', h(async (req, res) => {
       if (Array.isArray(j.iceServers)) servers.push(...j.iceServers); else console.warn('Cloudflare TURN:', JSON.stringify(j).slice(0, 200));
     } catch (e) { console.warn('Cloudflare TURN unreachable:', e.message); }
   } else if (I.turnUrls.length) servers.push({ urls: I.turnUrls, username: I.turnUsername, credential: I.turnCredential });
+  // the address this phone used to reach us is the one it can reach the laptop relay on
+  const local = String(req.socket.localAddress || '').replace(/^::ffff:/, '');
+  const relayHost = config.ice.lanTurnAddress || (local && !/^(127\.|::1$)/.test(local) ? local : '');
+  if (lanTurn && relayHost) servers.push({ urls: [`turn:${relayHost}:${config.ice.lanTurnPort}?transport=udp`], ...lanTurnCred });
   res.json({ iceServers: servers, mode: iceMode() });
 }));
 
@@ -254,7 +269,7 @@ app.get('/api/admin/overview', h(async (req, res) => {
   admin(req);
   const calls = all(`SELECT * FROM calls ORDER BY created_at DESC LIMIT 150`).map(c => ({ ...c, topics: c.topics_json ? JSON.parse(c.topics_json).topics : [], a_name: nameOf(c.a_user), b_name: nameOf(c.b_user), qc: c.qc_json ? JSON.parse(c.qc_json) : null,
     recordings: all(`SELECT id, user_id, mime, bytes, wav_path IS NOT NULL AS has_wav FROM recordings WHERE call_id=?`, c.id).map(r => ({ ...r, speaker: nameOf(r.user_id) })),
-    diag: all(`SELECT user_id, stage, json, at FROM call_diag WHERE call_id=? ORDER BY id`, c.id).map(d => ({ speaker: nameOf(d.user_id).split(' ')[0], stage: d.stage, at: d.at, ...JSON.parse(d.json) })) }));
+    diag: all(`SELECT user_id, stage, json, at FROM call_diag WHERE call_id=? ORDER BY id`, c.id).map(d => ({ ...JSON.parse(d.json), who: nameOf(d.user_id).split(' ')[0], stage: d.stage, at: d.at })) }));
   res.json({
     telebirr: telebirr.describe(), ffmpeg: await ffmpegAvailable(), minCallSec: config.minCallSec,
     online: [...sockets.keys()].map(id => ({ id, name: nameOf(id), queued: [...queue.entries()].find(([, v]) => v.includes(id))?.[0] || null })),
@@ -422,6 +437,7 @@ setInterval(() => { for (const ws of wss.clients) { if (!ws.isAlive) { ws.termin
 run(`UPDATE calls SET status='cancelled', end_reason='server_restart' WHERE status IN ('matching','ringing','live')`);
 
 export function start(port = config.port) {
+  startLanTurn();
   return new Promise(res => server.listen(port, config.host, () => {
     const ips = Object.values(os.networkInterfaces()).flat().filter(i => i && i.family === 'IPv4' && !i.internal).map(i => i.address);
     console.log(`Dimts server on port ${server.address().port}`);

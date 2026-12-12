@@ -36,7 +36,12 @@ export const config = {
     // or any TURN server with fixed credentials (coturn, Metered, ...)
     turnUrls: (env.TURN_URLS || '').split(',').map(s => s.trim()).filter(Boolean),
     turnUsername: env.TURN_USERNAME || '',
-    turnCredential: env.TURN_CREDENTIAL || ''
+    turnCredential: env.TURN_CREDENTIAL || '',
+    // built-in relay on the laptop for phones on the same network that cannot reach each other
+    // (Wi-Fi client isolation, hidden local addresses). Set LAN_TURN=0 to turn it off.
+    lanTurn: env.LAN_TURN !== '0',
+    lanTurnPort: num(env.LAN_TURN_PORT, 3478),
+    lanTurnAddress: env.LAN_TURN_ADDRESS || '' // force the address phones use for the laptop relay (normally detected)
   },
   approvalScreenVersion: 'v1.0',
 

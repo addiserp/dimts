@@ -47,7 +47,7 @@ test('register, sign in, validation', async () => {
   assert.equal(me.user.consentLanguage, 'Amharic');
   assert.equal((await api('PUT', '/api/me', { about: 'Updated', topics: ['Food & cooking', 'Football & sport', 'Music & culture'] }, B.token)).user.about, 'Updated');
   const ice = await api('GET', '/api/ice', null, B.token);
-  assert.equal(ice.mode, 'stun-only'); assert.ok(ice.iceServers[0].urls.length);
+  assert.equal(ice.mode, 'stun-only + laptop relay'); assert.ok(ice.iceServers[0].urls.length);
   assert.ok(A.token && B.token);
   assert.equal((await reg('0911223344', 'X', 'other')).status, 409);
   assert.equal((await api('POST', '/api/register', { phone: '123' })).status, 400);

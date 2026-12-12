@@ -248,10 +248,12 @@ function profile() {
     ${storyFields({ about: u.about, personality: u.personality, style: u.style, topics: S.profTopics })}
     <div style="height:10px"></div><button class="btn b-gh">Save</button></form>
   <div class="card"><h3>Consent</h3><div class="sub">You accepted consent form ${esc(u.consentVersion)} in ${esc(CL()[u.consentLanguage]?.name || u.consentLanguage || 'English')}.</div><details style="margin-top:8px"><summary>Read the form</summary><div class="consent" style="margin-top:8px">${consentHTML(u.consentLanguage || 'English')}</div></details></div>
-  <div class="card"><div class="row"><div><b>Server</b><div class="sub">${esc(S.server)}</div></div><button class="btn b-gh" id="srv" style="width:auto;padding:0 14px">Change</button></div></div>
+  <div class="card"><div class="row"><div><b>Server</b><div class="sub">${esc(S.server)}</div></div><button class="btn b-gh" id="srv" style="width:auto;padding:0 14px">Change</button></div>
+    <label class="check" style="margin-top:12px"><input type="checkbox" id="fr" ${store.get('forceRelay', false) ? 'checked' : ''}> <span>Always send call audio through the server <span class="sub">(try this if you can't hear each other)</span></span></label></div>
   <button class="btn b-no" id="lo">Sign out</button></div>`, true);
   bindChips($('tp'), S.profTopics, 8);
   $('pf').onsubmit = async e => { e.preventDefault(); if (S.profTopics.length < 2) return toast('Choose at least 2 topics', true); try { const r = await api('PUT', '/api/me', { language: $('lg').value, dialect: $('dl').value, region: $('rg').value, ageRange: $('ag').value, gender: $('gd').value, about: $('ab').value, personality: $('ps').value, style: $('sy').value, topics: S.profTopics }); S.user = r.user; store.set('user', r.user); toast('Saved'); } catch (x) { toast(x.message, true); } };
+  $('fr').onchange = () => { store.set('forceRelay', $('fr').checked); toast($('fr').checked ? 'Calls will go through the server' : 'Calls will connect directly when possible'); };
   $('lo').onclick = () => logout(); $('srv').onclick = () => setupScreen();
 }
 const TABS = { home, history, wallet: walletTab, profile };
@@ -355,7 +357,8 @@ async function startCall(m) {
   // STUN/TURN from the server: needed when the phones are not on the same Wi-Fi (harmless on a LAN)
   const iceServers = await (c.ice || fetchIce());
   if (S.call !== c) return; // call ended while we were getting ready
-  const pc = new RTCPeerConnection({ iceServers });
+  const relayOnly = store.get('forceRelay', false) && iceServers.some(x => [].concat(x.urls).some(u => /^turns?:/.test(u)));
+  const pc = new RTCPeerConnection({ iceServers, iceTransportPolicy: relayOnly ? 'relay' : 'all' });
   c.pc = pc; c.sentMedia = false; c.iceServers = iceServers;
   stream.getTracks().forEach(t => pc.addTrack(t, stream));
   pc.ontrack = e => {
@@ -399,14 +402,14 @@ async function applySignal(c, d) {
 }
 /* what the connection is doing, shown on the call screen and sent to the server for troubleshooting */
 async function stats(c) {
-  const out = { conn: c.pc?.connectionState, ice: c.pc?.iceConnectionState, signaling: c.pc?.signalingState, iceServers: (c.iceServers || []).length, playError: c.playError || null, sigError: c.sigError || null, remoteLevel: c.remoteLevel || 0, speaker: c.speaker, native: isNative() };
+  const out = { conn: c.pc?.connectionState, ice: c.pc?.iceConnectionState, signaling: c.pc?.signalingState, iceServers: (c.iceServers || []).length, relays: (c.iceServers || []).filter(x => [].concat(x.urls).some(u => /^turns?:/.test(u))).length, relayOnly: store.get('forceRelay', false), playError: c.playError || null, sigError: c.sigError || null, remoteLevel: c.remoteLevel || 0, loudspeaker: c.speaker, native: isNative() };
   try {
     const st = await c.pc.getStats(); const byId = {}; st.forEach(r => byId[r.id] = r);
     st.forEach(r => {
       if (r.type === 'candidate-pair' && (r.nominated || r.selected) && r.state === 'succeeded') { const l = byId[r.localCandidateId], rm = byId[r.remoteCandidateId]; out.path = `${l?.candidateType}/${l?.protocol} → ${rm?.candidateType}`; out.rttMs = r.currentRoundTripTime ? Math.round(r.currentRoundTripTime * 1000) : null; }
       if (r.type === 'outbound-rtp' && r.kind === 'audio') { out.sentBytes = r.bytesSent; out.sentPackets = r.packetsSent; }
       if (r.type === 'inbound-rtp' && r.kind === 'audio') { out.recvBytes = r.bytesReceived; out.recvPackets = r.packetsReceived; out.lost = r.packetsLost; out.audioLevel = r.audioLevel; }
-      if (r.type === 'local-candidate') (out.localTypes = out.localTypes || {})[r.candidateType] = 1;
+      if (r.type === 'local-candidate') { (out.localTypes = out.localTypes || {})[r.candidateType] = 1; if (String(r.address || r.ip || '').endsWith('.local')) out.mdns = true; }
       if (r.type === 'remote-candidate') (out.remoteTypes = out.remoteTypes || {})[r.candidateType] = 1;
     });
   } catch {}
