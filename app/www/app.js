@@ -18,7 +18,9 @@ const S = {
   ws: null, wsOk: false, call: null, // current call: { id, peer, language, role, pc, startedAt, ... }
   pending: {} // callId -> { status, progress, decision }
 };
-const base = () => `http://${S.server}`;
+// the server address can be a LAN address (192.168.1.20:8080) or a full internet URL (https://xyz.trycloudflare.com)
+const base = () => /^https?:\/\//.test(S.server) ? S.server.replace(/\/+$/, '') : `http://${S.server}`;
+const wsUrl = () => base().replace(/^http/, 'ws') + '/ws';
 
 /* ---------------- UI helpers ---------------- */
 let toastT;
@@ -61,14 +63,17 @@ const memRecs = {}; // fallback when IndexedDB is unavailable
 /* ---------------- setup, sign up, sign in ---------------- */
 function setupScreen(err) {
   show('setup', `<div class="full"><div class="logo"><svg width="34" height="34" viewBox="0 0 16 16" aria-hidden="true"><g fill="#fff"><rect x="1" y="6" width="2" height="4" rx="1"/><rect x="5" y="3" width="2" height="10" rx="1"/><rect x="9" y="1" width="2" height="14" rx="1"/><rect x="13" y="5" width="2" height="6" rx="1"/></g></svg></div>
-    <h2>Connect to the Dimts server</h2><p class="sub" style="max-width:340px">For this test, the server runs on a laptop on the same Wi-Fi. Enter the address it shows when it starts, for example 192.168.1.20:8080.</p>
-    <form id="f" style="width:100%;max-width:360px;text-align:left"><label for="srv">Server address</label><input id="srv" inputmode="url" autocapitalize="off" autocomplete="off" placeholder="192.168.1.20:8080" value="${esc(S.server)}">
+    <h2>Connect to the Dimts server</h2><p class="sub" style="max-width:340px">On the same Wi-Fi, enter the address the server shows when it starts, for example 192.168.1.20:8080. Over the internet, enter its https address, for example https://word-word-word.trycloudflare.com.</p>
+    <form id="f" style="width:100%;max-width:360px;text-align:left"><label for="srv">Server address</label><input id="srv" inputmode="url" autocapitalize="off" autocomplete="off" placeholder="192.168.1.20:8080 or https://…" value="${esc(S.server)}">
     <div class="err" id="e">${esc(err || '')}</div><button class="btn b-go" style="margin-top:8px">Connect</button></form></div>`);
   $('f').onsubmit = async e => {
-    e.preventDefault(); const v = $('srv').value.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-    if (!v) return; const old = S.server; S.server = v.includes(':') ? v : v + ':8080'; $('e').textContent = 'Connecting…';
+    e.preventDefault(); const raw = $('srv').value.trim();
+    if (!raw) return; const old = S.server;
+    if (/^https:\/\//i.test(raw)) S.server = raw.replace(/\/+$/, '').replace(/^(https:\/\/[^/]+).*$/i, '$1');
+    else { const v = raw.replace(/^http:\/\//i, '').replace(/\/.*$/, ''); S.server = v.includes(':') ? v : v + ':8080'; }
+    const v = S.server; $('e').textContent = 'Connecting…';
     try { S.info = await api('GET', '/api/health'); store.set('server', S.server); boot(); }
-    catch { S.server = old; $('e').textContent = `Could not reach ${v}. Check that the server is running and both are on the same Wi-Fi.`; }
+    catch { S.server = old; $('e').textContent = `Could not reach ${v}. Check that the server (and the tunnel, if you use one) is running, and that you are on the same Wi-Fi for a local address.`; }
   };
 }
 function welcome() {
@@ -90,7 +95,7 @@ const opts = (arr, sel) => arr.map(v => `<option ${v === sel ? 'selected' : ''}>
 let draft = {};
 function signup() {
   const langs = S.info?.languages || ['Amharic'];
-  show('signup', `<div class="hd"><small>Create account · step 1 of 2</small><div class="big">About you</div><div class="hsub">Buyers see only your age range, gender, language, dialect and region. Never your name or number.</div></div>
+  show('signup', `<div class="hd"><small>Create account · step 1 of 3</small><div class="big">About you</div><div class="hsub">Buyers see only your age range, gender, language, dialect and region. Never your name or number.</div></div>
   <div class="body"><form class="card lift" id="f">
     <label for="nm">Full name</label><input id="nm" autocomplete="name" value="${esc(draft.name || '')}">
     <label for="un">Username (friends call you with this)</label><input id="un" autocapitalize="off" value="${esc(draft.username || '')}">
@@ -100,38 +105,67 @@ function signup() {
     <label for="dl">Dialect or accent</label><input id="dl" placeholder="e.g. Gojjam, Shewa, Harar" value="${esc(draft.dialect || '')}">
     <label for="rg">Region</label><select id="rg">${opts(REGIONS, draft.region || 'Addis Ababa')}</select>
     <div class="two"><div><label for="ag" style="margin-top:0">Age range</label><select id="ag">${opts(AGES, draft.ageRange || '25–34')}</select></div><div><label for="gd" style="margin-top:0">Gender</label><select id="gd">${opts(['Female', 'Male'], draft.gender || 'Female')}</select></div></div>
-    <div class="err" id="e"></div><button class="btn b-go">Continue to consent</button><div style="height:8px"></div><button type="button" class="btn b-gh" id="back">Back</button></form></div>`);
+    <div class="err" id="e"></div><button class="btn b-go">Continue</button><div style="height:8px"></div><button type="button" class="btn b-gh" id="back">Back</button></form></div>`);
   $('back').onclick = welcome;
   $('f').onsubmit = e => {
     e.preventDefault();
-    draft = { name: $('nm').value.trim(), username: $('un').value.trim().toLowerCase(), phone: $('ph').value.replace(/\D/g, ''), pin: $('pin').value, language: $('lg').value, dialect: $('dl').value.trim(), region: $('rg').value, ageRange: $('ag').value, gender: $('gd').value };
+    draft = { ...draft, name: $('nm').value.trim(), username: $('un').value.trim().toLowerCase(), phone: $('ph').value.replace(/\D/g, ''), pin: $('pin').value, language: $('lg').value, dialect: $('dl').value.trim(), region: $('rg').value, ageRange: $('ag').value, gender: $('gd').value };
     if (!draft.name) return $('e').textContent = 'Enter your name';
     if (!/^[a-z0-9_]{3,20}$/.test(draft.username)) return $('e').textContent = 'Username: 3–20 letters, numbers or _';
     if (!/^(09|07)\d{8}$/.test(draft.phone)) return $('e').textContent = 'Enter a 10-digit mobile number, e.g. 0911234567';
     if (!/^\d{4,6}$/.test(draft.pin)) return $('e').textContent = 'PIN must be 4–6 digits';
-    consentScreen();
+    storyScreen();
   };
 }
-const CONSENT_TEXT = `<b>Consent to record and license my voice conversations (${'v1.0'})</b><ol>
-<li><b>What we record.</b> In a call, each phone records its own speaker on a separate track. We also keep your profile details: age range, gender, language, dialect and region.</li>
-<li><b>What we do with it.</b> If you and the other speaker both approve a call, we may license the recording and your profile details to companies that build AI, such as speech recognition and voice assistants.</li>
-<li><b>What we never share.</b> Your name, phone number and contacts are never sent to buyers. Names and numbers spoken in a call are removed before sharing.</li>
-<li><b>What buyers may not do.</b> Buyers agree not to try to identify you and not to copy your voice to make a synthetic version of you.</li>
-<li><b>Payment.</b> You and the other speaker share 50/50 what a buyer pays for a call. You are paid only when a call is accepted and licensed; not every call is. You can withdraw to telebirr from ETB ${S.info?.minWithdrawEtb ?? 200}.</li>
-<li><b>Your choice on every call.</b> After each call you decide. If you or the other speaker decline, the recording is deleted.</li>
-<li><b>Changing your mind.</b> You may withdraw approval before a call is licensed. Once licensed, it cannot be taken back from that buyer, but it will not be licensed again.</li>
-<li><b>Your rights.</b> You may ask to see, correct or delete your data at any time.</li>
-<li><b>Who can join.</b> You must be 18 or older and must not record anyone who has not agreed to these terms.</li></ol>
-<p class="sub">Test build: this form is a draft and is being reviewed by a lawyer.</p>`;
+const CL = () => window.CONSENT || {};
+function consentHTML(lang) {
+  const c = CL()[lang] || CL().English, min = S.info?.minWithdrawEtb ?? 200;
+  return `<b>${esc(c.title)} (v1.0)</b><ol>${c.points.map(([h, t]) => `<li><b>${esc(h)}</b> ${esc(t.replace('{min}', min))}</li>`).join('')}</ol><p class="sub">${esc(c.note)}</p>`;
+}
+const defaultConsentLang = lang => CL()[lang] ? lang : 'English';
+
+/* step 2: who you are as a speaker, used to find good conversation partners and real stories */
+function chipsHTML(all, picked) { return `<div class="chips">${all.map(t => `<button type="button" class="chip ${picked.includes(t) ? 'on' : ''}" data-chip="${esc(t)}" aria-pressed="${picked.includes(t)}">${esc(t)}</button>`).join('')}</div>`; }
+function bindChips(box, picked, max) {
+  box.addEventListener('click', e => {
+    const b = e.target.closest('[data-chip]'); if (!b) return;
+    const t = b.dataset.chip, i = picked.indexOf(t);
+    if (i >= 0) picked.splice(i, 1); else { if (picked.length >= max) return toast(`Choose up to ${max} topics`, true); picked.push(t); }
+    b.classList.toggle('on', i < 0); b.setAttribute('aria-pressed', String(i < 0));
+  });
+}
+function storyFields(d) {
+  const I = S.info || {};
+  return `<label for="ab">About me <span class="sub">(shown only to people you are matched with)</span></label>
+    <textarea id="ab" maxlength="400" placeholder="e.g. I grew up in Gondar, I drive a taxi in Addis and I love old Ethiopian music.">${esc(d.about || '')}</textarea>
+    <div class="two"><div><label for="ps" style="margin-top:0">Personality</label><select id="ps"><option value="">Choose</option>${opts(I.personalities || [], d.personality)}</select></div>
+    <div><label for="sy" style="margin-top:0">In a conversation I am a…</label><select id="sy"><option value="">Choose</option>${opts(I.styles || [], d.style)}</select></div></div>
+    <label>Topics I like to talk about <span class="sub">(choose 2 to 8)</span></label><div id="tp">${chipsHTML(I.topics || [], d.topics)}</div>`;
+}
+function readStory(d) { d.about = $('ab').value.trim(); d.personality = $('ps').value; d.style = $('sy').value; }
+function storyScreen() {
+  draft.topics = draft.topics || [];
+  show('story', `<div class="hd"><small>Create account · step 2 of 3</small><div class="big">Your stories</div><div class="hsub">We match you with people who like the same topics, so conversations are real stories, not small talk.</div></div>
+  <div class="body"><form class="card lift" id="f">${storyFields(draft)}
+    <div class="err" id="e"></div><button class="btn b-go">Continue to consent</button><div style="height:8px"></div><button type="button" class="btn b-gh" id="back">Back</button></form></div>`);
+  bindChips($('tp'), draft.topics, 8);
+  $('back').onclick = () => { readStory(draft); signup(); };
+  $('f').onsubmit = e => { e.preventDefault(); readStory(draft); if (draft.topics.length < 2) return $('e').textContent = 'Choose at least 2 topics'; consentScreen(); };
+}
 function consentScreen() {
-  const boxes = ['I am 18 years of age or older.', 'I have read and understood this form.', 'I agree that my approved calls and profile details may be licensed to AI companies as described.', 'I understand I am paid only for calls that are accepted and licensed.', 'I understand that once a call is licensed, it cannot be taken back from that buyer.'];
-  show('consent', `<div class="hd"><small>Create account · step 2 of 2</small><div class="big">Consent</div><div class="hsub">Read this before you agree.</div></div>
-  <div class="body"><form class="card lift" id="f"><div class="consent">${CONSENT_TEXT}</div>
-  ${boxes.map((b, i) => `<label class="check"><input type="checkbox" id="c${i}"> <span>${esc(b)}</span></label>`).join('')}
-  <div class="err" id="e"></div><button class="btn b-go" id="ok" disabled>Agree and create account</button><div style="height:8px"></div><button type="button" class="btn b-gh" id="back">Back</button></form></div>`);
-  const all = () => boxes.every((_, i) => $('c' + i).checked);
-  boxes.forEach((_, i) => $('c' + i).onchange = () => $('ok').disabled = !all());
-  $('back').onclick = signup;
+  draft.consentLanguage = draft.consentLanguage || defaultConsentLang(draft.language);
+  const langs = Object.keys(CL());
+  const c = CL()[draft.consentLanguage] || CL().English;
+  show('consent', `<div class="hd"><small>Create account · step 3 of 3</small><div class="big">Consent</div><div class="hsub">Read this before you agree. Choose the language you read best.</div></div>
+  <div class="body"><form class="card lift" id="f">
+  <div class="langsw" id="ls">${langs.map(l => `<button type="button" class="chip ${l === draft.consentLanguage ? 'on' : ''}" data-l="${esc(l)}">${esc(CL()[l].name)}</button>`).join('')}</div>
+  <div class="consent">${consentHTML(draft.consentLanguage)}</div>
+  ${c.checks.map((b, i) => `<label class="check"><input type="checkbox" id="c${i}"> <span>${esc(b)}</span></label>`).join('')}
+  <div class="err" id="e"></div><button class="btn b-go" id="ok" disabled>${esc(c.agree)}</button><div style="height:8px"></div><button type="button" class="btn b-gh" id="back">Back</button></form></div>`);
+  $('ls').onclick = e => { const b = e.target.closest('[data-l]'); if (b) { draft.consentLanguage = b.dataset.l; consentScreen(); } };
+  const all = () => c.checks.every((_, i) => $('c' + i).checked);
+  c.checks.forEach((_, i) => $('c' + i).onchange = () => $('ok').disabled = !all());
+  $('back').onclick = storyScreen;
   $('f').onsubmit = async e => {
     e.preventDefault(); if (!all()) return;
     try { const r = await api('POST', '/api/register', { ...draft, consentVersion: S.info?.consentFormVersion || 'v1.0', ageConfirmed: true }); draft = {}; signedIn(r); }
@@ -198,18 +232,20 @@ function walletTab() {
   };
 }
 function profile() {
-  S.tab = 'profile'; const u = S.user || {};
+  S.tab = 'profile'; const u = S.user || {}; S.profTopics = [...(u.topics || [])];
   show('profile', `<div class="hd"><small>Profile</small><div class="big">${esc(u.name)}</div><div class="hsub">@${esc(u.username)} · ${esc(u.phone)}</div></div><div class="body">
   <form class="card lift" id="pf"><h3>Speaker details</h3><div class="sub">Shared with buyers without your name or number.</div>
     <label for="lg">Language</label><select id="lg">${opts(S.info?.languages || [u.language], u.language)}</select>
     <label for="dl">Dialect or accent</label><input id="dl" value="${esc(u.dialect)}">
     <label for="rg">Region</label><select id="rg">${opts(REGIONS, u.region)}</select>
     <div class="two"><div><label for="ag" style="margin-top:0">Age range</label><select id="ag">${opts(AGES, u.ageRange)}</select></div><div><label for="gd" style="margin-top:0">Gender</label><select id="gd">${opts(['Female', 'Male'], u.gender)}</select></div></div>
+    ${storyFields({ about: u.about, personality: u.personality, style: u.style, topics: S.profTopics })}
     <div style="height:10px"></div><button class="btn b-gh">Save</button></form>
-  <div class="card"><h3>Consent</h3><div class="sub">You accepted consent form ${esc(u.consentVersion)}.</div><details style="margin-top:8px"><summary>Read the form</summary><div class="consent" style="margin-top:8px">${CONSENT_TEXT}</div></details></div>
+  <div class="card"><h3>Consent</h3><div class="sub">You accepted consent form ${esc(u.consentVersion)} in ${esc(CL()[u.consentLanguage]?.name || u.consentLanguage || 'English')}.</div><details style="margin-top:8px"><summary>Read the form</summary><div class="consent" style="margin-top:8px">${consentHTML(u.consentLanguage || 'English')}</div></details></div>
   <div class="card"><div class="row"><div><b>Server</b><div class="sub">${esc(S.server)}</div></div><button class="btn b-gh" id="srv" style="width:auto;padding:0 14px">Change</button></div></div>
   <button class="btn b-no" id="lo">Sign out</button></div>`, true);
-  $('pf').onsubmit = async e => { e.preventDefault(); try { const r = await api('PUT', '/api/me', { language: $('lg').value, dialect: $('dl').value, region: $('rg').value, ageRange: $('ag').value, gender: $('gd').value }); S.user = r.user; store.set('user', r.user); toast('Saved'); } catch (x) { toast(x.message, true); } };
+  bindChips($('tp'), S.profTopics, 8);
+  $('pf').onsubmit = async e => { e.preventDefault(); if (S.profTopics.length < 2) return toast('Choose at least 2 topics', true); try { const r = await api('PUT', '/api/me', { language: $('lg').value, dialect: $('dl').value, region: $('rg').value, ageRange: $('ag').value, gender: $('gd').value, about: $('ab').value, personality: $('ps').value, style: $('sy').value, topics: S.profTopics }); S.user = r.user; store.set('user', r.user); toast('Saved'); } catch (x) { toast(x.message, true); } };
   $('lo').onclick = () => logout(); $('srv').onclick = () => setupScreen();
 }
 const TABS = { home, history, wallet: walletTab, profile };
@@ -223,7 +259,7 @@ function connectWs() {
   clearTimeout(wsRetry);
   if (!S.token) return;
   try { S.ws && S.ws.close(); } catch {}
-  const ws = new WebSocket(`ws://${S.server}/ws?token=${encodeURIComponent(S.token)}`);
+  const ws = new WebSocket(`${wsUrl()}?token=${encodeURIComponent(S.token)}`);
   S.ws = ws;
   ws.onopen = async () => { S.wsOk = true; if (['home', 'history', 'wallet'].includes(S.screen)) { await refresh(); rerenderTab(); } };
   ws.onclose = ev => { if (S.ws !== ws) return; S.wsOk = false; if (ev.code === 4001) return logout(true); if (S.call && S.call.pc) toast('Lost connection to the server', true); wsRetry = setTimeout(connectWs, 2500); };
@@ -238,7 +274,7 @@ async function onMsg(m) {
     case 'unqueued': break;
     case 'match': ringStart(); matchScreen(m, 'match'); break;
     case 'incoming': ringStart(); matchScreen(m, 'incoming'); break;
-    case 'ringing': S.call = { id: m.callId, peer: m.peer, language: m.language }; ringingScreen(); break;
+    case 'ringing': S.call = { id: m.callId, peer: m.peer, language: m.language, topics: m.topics || [], prompts: m.prompts || [], pi: 0 }; ringingScreen(); break;
     case 'peer-accepted': if (S.screen === 'match') { const x = $('mwait'); if (x) x.textContent = `${S.call?.peer?.first || 'They'} accepted. Waiting for you…`; } break;
     case 'call-error': releaseMic(); S.call = null; toast(m.error, true); home(); break;
     case 'cancelled': ringStop(); if (S.call?.id === m.callId) { cleanupCall(); releaseMic(); S.call = null; toast({ declined: 'The other person declined', not_accepted: 'Match expired', no_answer: 'No answer', disconnected: 'The other person disconnected', hangup: 'Call cancelled' }[m.reason] || 'Call cancelled', true); await refresh(); home(); } break;
@@ -283,14 +319,17 @@ function ringingScreen() {
   $('hx').onclick = () => wsSend({ t: 'hangup', callId: S.call.id });
 }
 function matchScreen(m, kind) {
-  S.call = { id: m.callId, peer: m.peer, language: m.language };
-  const p = m.peer;
+  S.call = { id: m.callId, peer: m.peer, language: m.language, topics: m.topics || [], prompts: m.prompts || [], pi: 0 };
+  const p = m.peer, shared = (m.topics || []);
   show('match', `<div class="hd"><small>${kind === 'match' ? 'Match found' : 'Incoming call'}</small><div class="big">${esc(p.first)}</div><div class="hsub">${esc(m.language)}</div></div><div class="body"><div class="card lift">
     <div class="row" style="justify-content:flex-start;gap:12px"><div class="avatar">${esc((p.first || '?')[0])}</div><div><b>${esc(p.first)}</b> <span class="sub">@${esc(p.username)}</span><div class="sub">${esc(p.dialect || p.language)}${p.region ? ' · ' + esc(p.region) : ''}</div><div class="sub">${p.ageRange ? 'Age ' + esc(p.ageRange) : ''}</div></div></div>
+    ${p.about ? `<p style="margin:12px 0 0;font-size:14px">“${esc(p.about)}”</p>` : ''}
+    ${p.style || p.personality ? `<p class="sub" style="margin:6px 0 0">${esc([p.style, p.personality].filter(Boolean).join(' · '))}</p>` : ''}
+    ${shared.length ? `<div style="margin-top:8px"><span class="sub">You will talk about</span><br>${shared.map(t => `<span class="tchip">${esc(t)}</span>`).join('')}</div>` : ''}
     <p class="sub" style="margin:12px 0 0">Each phone records only its own speaker. After the call you both decide whether the recording may be licensed.</p>
     <p class="sub" id="mwait" style="margin:6px 0 0">Answer within ${m.timeoutSec} seconds.</p>
     <div class="two"><button class="btn b-no" id="rj">${kind === 'match' ? 'Skip' : 'Decline'}</button><button class="btn b-ok" id="ac">Accept</button></div></div>
-    <div class="card"><h3>Ideas to talk about</h3><div class="sub">Weekend plans · Food at home · Work and school · Football · Holidays · Travel stories</div></div></div>`);
+    ${(m.prompts || []).length ? `<div class="card"><h3>Start with a story</h3><p style="margin:0">${esc(m.prompts[0].text)}</p>${m.prompts[0].local ? `<p class="sub" style="margin:4px 0 0">${esc(m.prompts[0].local)}</p>` : ''}</div>` : ''}</div>`);
   $('ac').onclick = async () => { ringStop(); if (!(await ensureMic())) return wsSend({ t: 'reject', callId: m.callId }); $('ac').disabled = true; $('mwait').textContent = 'Connecting…'; wsSend({ t: 'accept', callId: m.callId }); };
   $('rj').onclick = () => { ringStop(); wsSend({ t: 'reject', callId: m.callId }); };
 }
@@ -298,17 +337,20 @@ function matchScreen(m, kind) {
 /* WebRTC over the local Wi-Fi: no STUN/TURN needed, the phones reach each other directly */
 let pendingCands = [];
 async function startCall(m) {
-  const c = S.call && S.call.id === m.callId ? S.call : (S.call = { id: m.callId, peer: {}, language: '' });
+  const c = S.call && S.call.id === m.callId ? S.call : (S.call = { id: m.callId, peer: {}, language: '', prompts: [], pi: 0 });
   c.initiator = m.initiator; pendingCands = [];
   let stream; try { stream = await getMic(); } catch { toast('Microphone not available', true); return wsSend({ t: 'hangup', callId: c.id }); }
-  const pc = new RTCPeerConnection({ iceServers: [] });
+  // STUN/TURN from the server: needed when the phones are not on the same Wi-Fi (harmless on a LAN)
+  let iceServers = [];
+  try { iceServers = (await api('GET', '/api/ice')).iceServers || []; } catch {}
+  const pc = new RTCPeerConnection({ iceServers });
   c.pc = pc; c.sentMedia = false;
   stream.getTracks().forEach(t => pc.addTrack(t, stream));
   pc.ontrack = e => { const a = $('remote'); a.srcObject = e.streams[0]; a.play().catch(() => {}); };
   pc.onicecandidate = e => { if (e.candidate) wsSend({ t: 'signal', callId: c.id, data: { cand: e.candidate } }); };
   pc.onconnectionstatechange = () => {
     if (pc.connectionState === 'connected' && !c.sentMedia) { c.sentMedia = true; wsSend({ t: 'media', callId: c.id }); }
-    if (pc.connectionState === 'failed') { toast('Audio connection failed', true); wsSend({ t: 'hangup', callId: c.id }); }
+    if (pc.connectionState === 'failed') { toast(iceServers.length > 1 ? 'Audio connection failed' : 'Audio could not connect. Over the internet the server needs a TURN relay (see README).', true); wsSend({ t: 'hangup', callId: c.id }); }
   };
   callScreen();
   if (c.initiator) { const o = await pc.createOffer(); await pc.setLocalDescription(o); wsSend({ t: 'signal', callId: c.id, data: { sdp: pc.localDescription } }); }
@@ -350,8 +392,13 @@ function callScreen() {
   show('call', `<div class="full callbg"><span class="rec" id="rs">Connecting audio…</span><div class="avatar" style="width:96px;height:96px;font-size:36px;margin:22px auto 10px">${esc((p.first || '?')[0])}</div>
   <h2 style="margin:0">${esc(p.first || '')}</h2><div style="color:#c9d3df;font-size:14px">${esc(c.language || '')}</div>
   <div class="meter" id="mt">${'<i></i>'.repeat(18)}</div><div class="timer" id="tm">0:00</div><div style="color:#c9d3df;font-size:13px;min-height:20px" id="mn"></div>
-  <div style="width:100%;max-width:280px;margin-top:26px"><button class="btn b-end" id="hu">End call</button></div>
+  ${c.prompts && c.prompts.length ? `<div class="prompt" id="pr"></div>` : ''}
+  <div style="width:100%;max-width:280px;margin-top:22px"><button class="btn b-end" id="hu">End call</button></div>
   <p style="color:#9aa8b8;font-size:12.5px;margin-top:16px;max-width:300px">Keep the screen on and the app open during the call.</p></div>`);
+  const drawPrompt = () => { const box = $('pr'); if (!box) return; const q = c.prompts[c.pi % c.prompts.length];
+    box.innerHTML = `<small>${esc(q.topic)} · idea ${c.pi % c.prompts.length + 1} of ${c.prompts.length}</small><p>${esc(q.text)}</p>${q.local ? `<p class="loc">${esc(q.local)}</p>` : ''}<button type="button" id="np">Next idea</button>`;
+    $('np').onclick = () => { c.pi++; drawPrompt(); }; };
+  drawPrompt();
   $('hu').onclick = () => { if (S.call && S.call.startedAt && (Date.now() - S.call.startedAt) / 1000 < (S.call.minSec || 0) && !S.call.confirmEnd) { S.call.confirmEnd = true; $('mn').textContent = 'Shorter than the minimum: this call will not be paid. Tap End call again to end.'; return; } wsSend({ t: 'hangup', callId: c.id }); };
   clearInterval(tick);
   tick = setInterval(() => {

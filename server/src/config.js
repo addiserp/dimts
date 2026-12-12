@@ -25,6 +25,19 @@ export const config = {
   languages: ['Amharic', 'Afaan Oromo', 'Tigrinya', 'Af-Somali', 'Sidaamu Afoo', 'Wolaytta'],
 
   consentFormVersion: 'v1.0',
+
+  // Call audio over the internet. Same Wi-Fi needs none of this; across the internet the phones need
+  // STUN to find their public address and, behind mobile-network NAT, a TURN relay.
+  ice: {
+    stun: (env.STUN_URLS || 'stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302').split(',').map(s => s.trim()).filter(Boolean),
+    // Cloudflare Realtime TURN: short-lived credentials generated per call (first 1,000 GB a month free)
+    cfTurnKeyId: env.CF_TURN_KEY_ID || '',
+    cfTurnApiToken: env.CF_TURN_API_TOKEN || '',
+    // or any TURN server with fixed credentials (coturn, Metered, ...)
+    turnUrls: (env.TURN_URLS || '').split(',').map(s => s.trim()).filter(Boolean),
+    turnUsername: env.TURN_USERNAME || '',
+    turnCredential: env.TURN_CREDENTIAL || ''
+  },
   approvalScreenVersion: 'v1.0',
 
   // telebirr: "simulator" (default, for local tests) or "telebirr" (real gateway, needs Ethio telecom credentials)

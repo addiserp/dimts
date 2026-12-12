@@ -30,7 +30,8 @@ function phone(token) {
   const sendm = m => ws.send(JSON.stringify(m));
   return new Promise(r => ws.on('open', () => r({ ws, next, send: sendm })));
 }
-const reg = (phoneNo, name, username) => api('POST', '/api/register', { phone: phoneNo, name, username, pin: '1234', language: 'Amharic', dialect: 'Addis Ababa', region: 'Addis Ababa', ageRange: '25-34', gender: 'Female', consentVersion: 'v1.0', ageConfirmed: true });
+const reg = (phoneNo, name, username, topics = ['Family & childhood', 'Food & cooking', 'Football & sport'], style = 'Storyteller') => api('POST', '/api/register', { phone: phoneNo, name, username, pin: '1234', language: 'Amharic', dialect: 'Addis Ababa', region: 'Addis Ababa', ageRange: '25-34', gender: 'Female', consentVersion: 'v1.0', ageConfirmed: true,
+  about: 'I grew up in Gondar and drive a taxi now.', personality: 'Outgoing', style, topics, consentLanguage: 'Amharic' });
 
 // a 4-second spoken-like test track: tone bursts with pauses, encoded as webm/opus like the phones send
 const track = path.join(dir, 't.webm');
@@ -39,7 +40,14 @@ execFileSync('ffmpeg', ['-y', '-v', 'error', '-f', 'lavfi', '-i', "sine=f=220:d=
 let A, B, pa, pb;
 test('register, sign in, validation', async () => {
   A = await reg('0911223344', 'Hana Girma', 'hana');
-  B = await reg('0922334455', 'Dawit Bekele', 'dawit');
+  B = await reg('0922334455', 'Dawit Bekele', 'dawit', ['Food & cooking', 'Football & sport', 'Music & culture'], 'Good listener');
+  assert.equal((await reg('0933445566', 'No Topics', 'notopics', [])).status, 400);
+  const me = await api('GET', '/api/me', null, B.token);
+  assert.deepEqual(me.user.topics, ['Food & cooking', 'Football & sport', 'Music & culture']);
+  assert.equal(me.user.consentLanguage, 'Amharic');
+  assert.equal((await api('PUT', '/api/me', { about: 'Updated', topics: ['Food & cooking', 'Football & sport', 'Music & culture'] }, B.token)).user.about, 'Updated');
+  const ice = await api('GET', '/api/ice', null, B.token);
+  assert.equal(ice.mode, 'stun-only'); assert.ok(ice.iceServers[0].urls.length);
   assert.ok(A.token && B.token);
   assert.equal((await reg('0911223344', 'X', 'other')).status, 409);
   assert.equal((await api('POST', '/api/register', { phone: '123' })).status, 400);
@@ -53,6 +61,10 @@ async function makeCall() {
   pb.send({ t: 'queue', language: 'Amharic' });
   const ma = await pa.next('match'), mb = await pb.next('match');
   assert.equal(ma.callId, mb.callId); assert.equal(ma.peer.first, 'Dawit');
+  assert.deepEqual(ma.topics, ['Food & cooking', 'Football & sport']);
+  assert.ok(ma.prompts.length >= 2 && ma.prompts[0].local, 'Amharic prompt expected');
+  assert.equal(mb.peer.about, 'I grew up in Gondar and drive a taxi now.');
+  assert.equal(ma.peer.phone, undefined);
   pa.send({ t: 'accept', callId: ma.callId }); pb.send({ t: 'accept', callId: ma.callId });
   const ca = await pa.next('connect'), cb = await pb.next('connect');
   assert.notEqual(ca.initiator, cb.initiator);
@@ -120,4 +132,6 @@ test('license a batch, speakers paid 50/50, withdraw to telebirr (simulator)', a
   assert.match(after2.withdrawals[0].provider_ref, /^SIM/);
   const ov = await api('GET', '/api/admin/overview', null, null, { 'X-Admin-Pin': '9999' });
   assert.equal(ov.consent.length, 4); assert.equal(ov.licenses.length, 1);
+  assert.equal(ov.consent[0].consent_language, 'Amharic');
+  assert.ok(ov.calls.some(c => c.topics.includes('Food & cooking')));
 });

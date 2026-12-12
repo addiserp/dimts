@@ -10,6 +10,7 @@ import { config } from './config.js';
 import { db, one, all, run, tx, now, nextId, balance } from './db.js';
 import * as telebirr from './telebirr.js';
 import { checkCall, ffmpegAvailable } from './qc.js';
+import { TOPIC_NAMES, PERSONALITIES, STYLES, CONSENT_LANGUAGES, topicsOf, matchScore, callTopics } from './topics.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -22,8 +23,22 @@ const checkPin = (pin, stored) => { const [salt] = stored.split(':'); return cry
 const r2 = n => Math.round(n * 100) / 100;
 const rate = lang => config.payRates[lang] ?? 450;
 const estimate = (lang, sec) => r2(rate(lang) * sec / 3600 / 2);
-const publicUser = u => u && ({ id: u.id, name: u.name, first: u.name.split(' ')[0], username: u.username, phone: u.phone, language: u.language, dialect: u.dialect, region: u.region, ageRange: u.age_range, gender: u.gender, consentVersion: u.consent_version });
-const peerCard = u => ({ first: u.name.split(' ')[0], username: u.username, language: u.language, dialect: u.dialect, region: u.region, ageRange: u.age_range });
+const publicUser = u => u && ({ id: u.id, name: u.name, first: u.name.split(' ')[0], username: u.username, phone: u.phone, language: u.language, dialect: u.dialect, region: u.region, ageRange: u.age_range, gender: u.gender,
+  about: u.about || '', personality: u.personality || '', style: u.style || '', topics: topicsOf(u), consentVersion: u.consent_version, consentLanguage: u.consent_language || 'English' });
+// what a matched speaker sees about the other person (never phone number or full name)
+const peerCard = u => ({ first: u.name.split(' ')[0], username: u.username, language: u.language, dialect: u.dialect, region: u.region, ageRange: u.age_range, about: u.about || '', personality: u.personality || '', style: u.style || '', topics: topicsOf(u) });
+function cleanProfile(b, partial) {
+  const out = {};
+  if (b.about !== undefined) out.about = String(b.about || '').trim().slice(0, 400);
+  if (b.personality !== undefined) { if (b.personality && !PERSONALITIES.includes(b.personality)) throw new HttpError(400, 'Unknown personality'); out.personality = b.personality || ''; }
+  if (b.style !== undefined) { if (b.style && !STYLES.includes(b.style)) throw new HttpError(400, 'Unknown conversation style'); out.style = b.style || ''; }
+  if (b.topics !== undefined || !partial) {
+    const t = Array.isArray(b.topics) ? [...new Set(b.topics)].filter(x => TOPIC_NAMES.includes(x)) : [];
+    if (t.length < 2) throw new HttpError(400, 'Choose at least 2 topics you like to talk about');
+    out.topics = JSON.stringify(t.slice(0, 8));
+  }
+  return out;
+}
 class HttpError extends Error { constructor(code, msg) { super(msg); this.code = code; } }
 const h = fn => async (req, res) => { try { await fn(req, res); } catch (e) { res.status(e.code || 500).json({ error: e.message || String(e) }); if (!e.code) console.error(e); } };
 
@@ -45,7 +60,8 @@ function admin(req) {
 }
 
 /* ---------------- accounts ---------------- */
-app.get('/api/health', h(async (req, res) => res.json({ ok: true, name: 'Dimts local server', minCallSec: config.minCallSec, minWithdrawEtb: config.minWithdrawEtb, languages: config.languages, consentFormVersion: config.consentFormVersion, telebirr: telebirr.describe().mode })));
+app.get('/api/health', h(async (req, res) => res.json({ ok: true, name: 'Dimts server', minCallSec: config.minCallSec, minWithdrawEtb: config.minWithdrawEtb, languages: config.languages, consentFormVersion: config.consentFormVersion,
+  consentLanguages: CONSENT_LANGUAGES, topics: TOPIC_NAMES, personalities: PERSONALITIES, styles: STYLES, telebirr: telebirr.describe().mode, relay: iceMode() })));
 
 app.post('/api/register', h(async (req, res) => {
   const b = req.body || {};
@@ -57,11 +73,14 @@ app.post('/api/register', h(async (req, res) => {
   if (!/^\d{4,6}$/.test(String(b.pin || ''))) throw new HttpError(400, 'PIN must be 4–6 digits');
   if (!config.languages.includes(b.language)) throw new HttpError(400, 'Choose your language');
   if (b.consentVersion !== config.consentFormVersion || !b.ageConfirmed) throw new HttpError(400, 'Please accept the consent form');
+  const prof = cleanProfile(b, false);
+  const consentLanguage = CONSENT_LANGUAGES.includes(b.consentLanguage) ? b.consentLanguage : 'English';
   if (one(`SELECT 1 FROM users WHERE phone=?`, phone)) throw new HttpError(409, 'This phone number already has an account. Sign in instead.');
   if (one(`SELECT 1 FROM users WHERE username=?`, username)) throw new HttpError(409, 'That username is taken');
   const u = { id: uid(), token: crypto.randomBytes(24).toString('hex') };
-  run(`INSERT INTO users(id,phone,name,username,pin_hash,token,language,dialect,region,age_range,gender,consent_version,consent_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    u.id, phone, String(b.name).trim(), username, hashPin(b.pin), u.token, b.language, b.dialect || '', b.region || '', b.ageRange || '', b.gender || '', b.consentVersion, now(), now());
+  run(`INSERT INTO users(id,phone,name,username,pin_hash,token,language,dialect,region,age_range,gender,consent_version,consent_at,created_at,about,personality,style,topics,consent_language) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    u.id, phone, String(b.name).trim(), username, hashPin(b.pin), u.token, b.language, b.dialect || '', b.region || '', b.ageRange || '', b.gender || '', b.consentVersion, now(), now(),
+    prof.about || '', prof.personality || '', prof.style || '', prof.topics, consentLanguage);
   res.json({ token: u.token, user: publicUser(one(`SELECT * FROM users WHERE id=?`, u.id)) });
 }));
 
@@ -78,8 +97,10 @@ app.get('/api/me', h(async (req, res) => { const u = auth(req); res.json({ user:
 app.put('/api/me', h(async (req, res) => {
   const u = auth(req), b = req.body || {};
   if (b.language && !config.languages.includes(b.language)) throw new HttpError(400, 'Unknown language');
-  run(`UPDATE users SET language=COALESCE(?,language), dialect=COALESCE(?,dialect), region=COALESCE(?,region), age_range=COALESCE(?,age_range), gender=COALESCE(?,gender) WHERE id=?`,
-    b.language ?? null, b.dialect ?? null, b.region ?? null, b.ageRange ?? null, b.gender ?? null, u.id);
+  const prof = cleanProfile(b, true);
+  run(`UPDATE users SET language=COALESCE(?,language), dialect=COALESCE(?,dialect), region=COALESCE(?,region), age_range=COALESCE(?,age_range), gender=COALESCE(?,gender),
+       about=COALESCE(?,about), personality=COALESCE(?,personality), style=COALESCE(?,style), topics=COALESCE(?,topics) WHERE id=?`,
+    b.language ?? null, b.dialect ?? null, b.region ?? null, b.ageRange ?? null, b.gender ?? null, prof.about ?? null, prof.personality ?? null, prof.style ?? null, prof.topics ?? null, u.id);
   res.json({ user: publicUser(one(`SELECT * FROM users WHERE id=?`, u.id)) });
 }));
 
@@ -97,7 +118,7 @@ function callView(c, me) {
   const rec = one(`SELECT bytes FROM recordings WHERE call_id=? AND user_id=?`, c.id, me);
   const earned = one(`SELECT SUM(amount) AS a FROM ledger WHERE user_id=? AND kind='call_earning' AND ref=?`, me, c.id)?.a || 0;
   return { id: c.id, language: c.language, mode: c.mode, peer: other ? peerCard(other) : null, startedAt: c.started_at, durationSec: c.duration_sec, status: c.status, endReason: c.end_reason,
-    myDecision: mine?.decision || null, uploaded: !!rec, estimate: estimate(c.language, c.duration_sec), earned: r2(earned), qc: c.qc_json ? JSON.parse(c.qc_json) : null };
+    myDecision: mine?.decision || null, uploaded: !!rec, topics: c.topics_json ? JSON.parse(c.topics_json).topics : [], estimate: estimate(c.language, c.duration_sec), earned: r2(earned), qc: c.qc_json ? JSON.parse(c.qc_json) : null };
 }
 app.get('/api/calls', h(async (req, res) => {
   const u = auth(req);
@@ -113,8 +134,8 @@ app.post('/api/calls/:id/decision', h(async (req, res) => {
   if (one(`SELECT 1 FROM consent_records WHERE call_id=? AND user_id=?`, c.id, u.id)) throw new HttpError(409, 'You already decided on this call');
   const other = c.a_user === u.id ? c.b_user : c.a_user;
   const status = tx(() => {
-    run(`INSERT INTO consent_records(id,call_id,user_id,decision,at,form_version,screen_version,device) VALUES(?,?,?,?,?,?,?,?)`,
-      nextId('CR'), c.id, u.id, decision, now(), u.consent_version, config.approvalScreenVersion, String(req.body?.device || req.headers['x-device'] || '').slice(0, 120));
+    run(`INSERT INTO consent_records(id,call_id,user_id,decision,at,form_version,screen_version,device,consent_language) VALUES(?,?,?,?,?,?,?,?,?)`,
+      nextId('CR'), c.id, u.id, decision, now(), u.consent_version, config.approvalScreenVersion, String(req.body?.device || req.headers['x-device'] || '').slice(0, 120), u.consent_language || 'English');
     if (decision === 'declined') { run(`UPDATE calls SET status='declined' WHERE id=?`, c.id); return 'deleted'; }
     if (one(`SELECT 1 FROM consent_records WHERE call_id=? AND user_id=? AND decision='approved'`, c.id, other)) { run(`UPDATE calls SET status='uploading' WHERE id=?`, c.id); return 'upload'; }
     return 'waiting';
@@ -155,6 +176,23 @@ async function runQc(callId) {
   run(`UPDATE calls SET status=?, qc_json=? WHERE id=?`, status, JSON.stringify(qc), callId);
   [c.a_user, c.b_user].forEach(x => send(x, { t: 'call-status', callId, status }));
 }
+
+/* ---------------- call audio routes: STUN / TURN for calls over the internet ---------------- */
+function iceMode() { const I = config.ice; return I.cfTurnKeyId && I.cfTurnApiToken ? 'cloudflare-turn' : I.turnUrls.length ? 'turn' : 'stun-only'; }
+app.get('/api/ice', h(async (req, res) => {
+  auth(req);
+  const I = config.ice, servers = [];
+  if (I.stun.length) servers.push({ urls: I.stun });
+  if (I.cfTurnKeyId && I.cfTurnApiToken) {
+    try {
+      const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${I.cfTurnKeyId}/credentials/generate-ice-servers`, {
+        method: 'POST', headers: { Authorization: `Bearer ${I.cfTurnApiToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ttl: 4 * 3600 }) });
+      const j = await r.json();
+      if (Array.isArray(j.iceServers)) servers.push(...j.iceServers); else console.warn('Cloudflare TURN:', JSON.stringify(j).slice(0, 200));
+    } catch (e) { console.warn('Cloudflare TURN unreachable:', e.message); }
+  } else if (I.turnUrls.length) servers.push({ urls: I.turnUrls, username: I.turnUsername, credential: I.turnCredential });
+  res.json({ iceServers: servers, mode: iceMode() });
+}));
 
 /* ---------------- wallet and telebirr ---------------- */
 function wallet(userId) {
@@ -204,12 +242,12 @@ app.post('/api/telebirr/notify', h(async (req, res) => {
 const nameOf = id => one(`SELECT name FROM users WHERE id=?`, id)?.name || '?';
 app.get('/api/admin/overview', h(async (req, res) => {
   admin(req);
-  const calls = all(`SELECT * FROM calls ORDER BY created_at DESC LIMIT 150`).map(c => ({ ...c, a_name: nameOf(c.a_user), b_name: nameOf(c.b_user), qc: c.qc_json ? JSON.parse(c.qc_json) : null,
+  const calls = all(`SELECT * FROM calls ORDER BY created_at DESC LIMIT 150`).map(c => ({ ...c, topics: c.topics_json ? JSON.parse(c.topics_json).topics : [], a_name: nameOf(c.a_user), b_name: nameOf(c.b_user), qc: c.qc_json ? JSON.parse(c.qc_json) : null,
     recordings: all(`SELECT id, user_id, mime, bytes, wav_path IS NOT NULL AS has_wav FROM recordings WHERE call_id=?`, c.id).map(r => ({ ...r, speaker: nameOf(r.user_id) })) }));
   res.json({
     telebirr: telebirr.describe(), ffmpeg: await ffmpegAvailable(), minCallSec: config.minCallSec,
     online: [...sockets.keys()].map(id => ({ id, name: nameOf(id), queued: [...queue.entries()].find(([, v]) => v.includes(id))?.[0] || null })),
-    users: all(`SELECT id, name, username, phone, language, dialect, region, age_range, gender, consent_version, created_at FROM users ORDER BY created_at DESC`).map(u => ({ ...u, balance: balance(u.id) })),
+    users: all(`SELECT id, name, username, phone, language, dialect, region, age_range, gender, about, personality, style, topics, consent_version, consent_language, created_at FROM users ORDER BY created_at DESC`).map(u => ({ ...u, topics: topicsOf(u), balance: balance(u.id) })),
     calls,
     consent: all(`SELECT cr.*, u.name, u.username FROM consent_records cr JOIN users u ON u.id=cr.user_id ORDER BY cr.at DESC LIMIT 200`),
     hours: all(`SELECT language, status, COUNT(*) AS calls, SUM(duration_sec)/3600.0 AS hours FROM calls WHERE status IN ('in_dataset','licensed') GROUP BY language, status`),
@@ -263,10 +301,10 @@ function send(userId, msg) { const ws = sockets.get(userId); if (ws && ws.readyS
 function unqueue(userId) { for (const [l, arr] of queue) queue.set(l, arr.filter(x => x !== userId)); }
 function busy(userId) { for (const c of live.values()) if (c.a === userId || c.b === userId) return c; return null; }
 
-function createCall(a, b, language, mode) {
+function createCall(a, b, language, mode, topics) {
   const id = nextId('CALL');
-  run(`INSERT INTO calls(id,a_user,b_user,language,mode,created_at,status) VALUES(?,?,?,?,?,?,?)`, id, a, b, language, mode, now(), mode === 'match' ? 'matching' : 'ringing');
-  const c = { id, a, b, language, mode, accepted: new Set(mode === 'direct' ? [a] : []), media: new Set(), startedMs: 0, timers: [] };
+  run(`INSERT INTO calls(id,a_user,b_user,language,mode,created_at,status,topics_json) VALUES(?,?,?,?,?,?,?,?)`, id, a, b, language, mode, now(), mode === 'match' ? 'matching' : 'ringing', JSON.stringify(topics));
+  const c = { id, a, b, language, mode, topics, accepted: new Set(mode === 'direct' ? [a] : []), media: new Set(), startedMs: 0, timers: [] };
   live.set(id, c);
   c.timers.push(setTimeout(() => { if (!c.connected) cancel(c, mode === 'match' ? 'not_accepted' : 'no_answer'); }, config.matchAcceptSec * 1000));
   return c;
@@ -314,13 +352,20 @@ wss.on('connection', (ws, req) => {
         if (busy(u.id)) return;
         unqueue(u.id);
         const arr = queue.get(lang) || [];
-        const peer = arr.find(x => x !== u.id && sockets.has(x) && !busy(x));
+        // best partner among the people waiting: shared topics, complementary styles, someone new
+        const recent = new Set(all(`SELECT CASE WHEN a_user=? THEN b_user ELSE a_user END AS p FROM calls WHERE (a_user=? OR b_user=?) AND created_at > ?`, u.id, u.id, u.id, new Date(Date.now() - 86400e3).toISOString()).map(r => r.p));
+        let peer = null, best = -Infinity;
+        for (const x of arr) {
+          if (x === u.id || !sockets.has(x) || busy(x)) continue;
+          const sc = matchScore(u, one(`SELECT * FROM users WHERE id=?`, x), recent);
+          if (sc > best) { best = sc; peer = x; }
+        }
         if (peer) {
           queue.set(lang, arr.filter(x => x !== peer));
-          const call = createCall(peer, u.id, lang, 'match');
           const pu = one(`SELECT * FROM users WHERE id=?`, peer);
-          send(peer, { t: 'match', callId: call.id, peer: peerCard(u), language: lang, timeoutSec: config.matchAcceptSec });
-          send(u.id, { t: 'match', callId: call.id, peer: peerCard(pu), language: lang, timeoutSec: config.matchAcceptSec });
+          const call = createCall(peer, u.id, lang, 'match', callTopics(pu, u, lang));
+          send(peer, { t: 'match', callId: call.id, peer: peerCard(u), language: lang, timeoutSec: config.matchAcceptSec, ...call.topics });
+          send(u.id, { t: 'match', callId: call.id, peer: peerCard(pu), language: lang, timeoutSec: config.matchAcceptSec, ...call.topics });
         } else { queue.set(lang, [...arr, u.id]); send(u.id, { t: 'queued', language: lang, waiting: arr.length + 1 }); }
         break;
       }
@@ -332,9 +377,9 @@ wss.on('connection', (ws, req) => {
         if (busy(callee.id)) return send(u.id, { t: 'call-error', error: `${callee.name.split(' ')[0]} is in another call` });
         unqueue(u.id);
         const lang = config.languages.includes(m.language) ? m.language : u.language;
-        const call = createCall(u.id, callee.id, lang, 'direct');
-        send(callee.id, { t: 'incoming', callId: call.id, peer: peerCard(u), language: lang, timeoutSec: config.matchAcceptSec });
-        send(u.id, { t: 'ringing', callId: call.id, peer: peerCard(callee), language: lang });
+        const call = createCall(u.id, callee.id, lang, 'direct', callTopics(u, callee, lang));
+        send(callee.id, { t: 'incoming', callId: call.id, peer: peerCard(u), language: lang, timeoutSec: config.matchAcceptSec, ...call.topics });
+        send(u.id, { t: 'ringing', callId: call.id, peer: peerCard(callee), language: lang, ...call.topics });
         break;
       }
       case 'accept': if (party && !c.connected) { c.accepted.add(u.id); unqueue(u.id); if (c.accepted.size === 2) connect(c); else send(c.a === u.id ? c.b : c.a, { t: 'peer-accepted', callId: c.id }); } break;
@@ -371,7 +416,7 @@ export function start(port = config.port) {
     console.log(`Dimts server on port ${server.address().port}`);
     console.log(`  Phones: enter one of these addresses in the app → ${ips.map(ip => `${ip}:${server.address().port}`).join(', ') || '(no LAN address found)'}`);
     console.log(`  Admin console: http://localhost:${server.address().port}/admin  (PIN ${config.adminPin === '1234' ? '1234, change with ADMIN_PIN' : 'from ADMIN_PIN'})`);
-    console.log(`  telebirr: ${telebirr.describe().mode} · minimum call ${config.minCallSec}s`);
+    console.log(`  telebirr: ${telebirr.describe().mode} · call relay: ${iceMode()} · minimum call ${config.minCallSec}s`);
     res(server);
   }));
 }

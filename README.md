@@ -2,7 +2,7 @@
 
 Dimts (ድምጽ, "voice") is a calling app for Ethiopian languages. Two people talk, both approve the recording after the call, and approved recordings become speech data that can be licensed to AI companies. Speakers share what a buyer pays, 50/50, and cash out to telebirr.
 
-This repository is the **local test build**: the server runs on a laptop, and the Android phones connect to it over the same Wi-Fi. No internet is needed during a test.
+This repository is the **test build**. The server runs on a laptop. Phones connect to it over the same Wi-Fi (no internet needed), or from anywhere over the internet through a free Cloudflare tunnel, without a public IP address (see [Test over the internet](#test-over-the-internet-no-public-ip)).
 
 ```
  Phone A ──Wi-Fi──┐                     ┌── Admin console (laptop browser)
@@ -19,14 +19,24 @@ This repository is the **local test build**: the server runs on a laptop, and th
 
 ## How a call works
 
-1. A speaker taps **Find someone to talk to** (or calls a friend by username). The server matches two people who chose the same language. Both accept.
-2. The phones connect to each other directly over the Wi-Fi. **Each phone records only its own speaker.**
+1. A speaker taps **Find someone to talk to** (or calls a friend by username). The server matches two people who chose the same language, preferring people who share topics, have complementary styles (a storyteller with a listener) and have not talked in the last day. Both see each other's "about me" and shared topics, then accept.
+2. The phones connect to each other directly. **Each phone records only its own speaker.** The call screen shows story prompts from the shared topics (in Amharic too for Amharic calls), with **Next idea** to move on.
 3. When the call ends, both see **Approve this call for licensing?** Each decision is saved as a consent record (time, form version, screen version, device).
 4. If either speaker declines, the recording is deleted from both phones and never sent.
 5. If both approve, each phone uploads its own track to the server. Until then the recording stays on the phone.
 6. The server checks the call: length, loudness, how much of each track is speech. Each track is converted to 16 kHz mono WAV, the delivery format buyers expect.
 7. Accepted calls wait for a buyer. In the admin console you license a batch to a buyer (a test action). Both speakers are paid 50/50 of the per-hour rate.
 8. Speakers cash out to telebirr from the Wallet tab (minimum ETB 200).
+
+## Speaker profile and consent
+
+Sign-up has three steps:
+
+1. **About you:** name, username, telebirr number, PIN, language, dialect, region, age range, gender.
+2. **Your stories:** a short "about me", personality (outgoing, reserved, in between), conversation style (storyteller, good listener, asks questions, makes people laugh) and 2 to 8 topics, from family and childhood to coffee and neighbours. These drive matching and the prompts during calls. The topics also label each call in the dataset. "About me" is shown only to matched speakers and is never sent to buyers.
+3. **Consent:** the speaker reads the form in English, Amharic, Afaan Oromo, Tigrinya or Somali and ticks five boxes. The language they read it in is saved with their account and with every consent record.
+
+The translations in `app/www/consent.js` are drafts. Have each one checked by a native-speaking translator, and the form by a lawyer, before real use. Story prompts are in `server/src/topics.js`.
 
 ## Run a test
 
@@ -68,6 +78,43 @@ Download the APK from this repository's **Releases** page (or from the latest ru
 
 Recordings are saved in `server/data/recordings/<call id>/`, and the database in `server/data/dimts.db`.
 
+## Test over the internet (no public IP)
+
+You need two things: a way for phones to reach the laptop's server, and a relay for call audio between phones on different networks.
+
+### 1. Reach the server: Cloudflare Tunnel (free, no account needed for a test)
+
+Install `cloudflared` on the laptop ([downloads](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/); on Windows `winget install --id Cloudflare.cloudflared`). With the server running, open a second terminal:
+
+```bash
+cloudflared tunnel --url http://localhost:8080
+```
+
+It prints an address like `https://three-random-words.trycloudflare.com`. Type that full address into the app's server screen on each phone. Phones can now be on any Wi-Fi or on mobile data.
+
+- The quick-tunnel address changes every time you restart `cloudflared`. For a fixed address, create a named tunnel with a free Cloudflare account and your own domain.
+- The admin console is reachable through the tunnel too, so **set your own `ADMIN_PIN`**.
+
+### 2. Relay call audio: TURN
+
+On the same Wi-Fi, phones talk directly. On different networks they first try to connect directly using STUN, which is on by default. Mobile networks often block that, so add a TURN relay. The server hands out relay credentials for each call; nothing changes in the app.
+
+**Cloudflare Realtime TURN** (recommended). In the Cloudflare dashboard, go to Realtime → TURN and create a TURN key. Then start the server with:
+
+```bash
+CF_TURN_KEY_ID=...  CF_TURN_API_TOKEN=...  npm start
+```
+
+Cloudflare's current pricing gives the first 1,000 GB a month free, then $0.05 per GB. A relayed voice call uses very roughly 20–40 MB an hour.
+
+**Any other TURN server** (your own coturn, Metered, etc.):
+
+```bash
+TURN_URLS=turn:turn.example.com:3478,turns:turn.example.com:5349 TURN_USERNAME=... TURN_CREDENTIAL=... npm start
+```
+
+When the server starts it prints `call relay: cloudflare-turn`, `turn` or `stun-only`.
+
 ## Settings
 
 Set these as environment variables before `npm start`.
@@ -81,6 +128,9 @@ Set these as environment variables before `npm start`.
 | `MIN_WITHDRAW_ETB` | `200` | Minimum telebirr cash-out |
 | `DATA_DIR` | `server/data` | Where recordings and the database are kept |
 | `TELEBIRR_MODE` | `simulator` | `simulator` or `telebirr` |
+| `CF_TURN_KEY_ID`, `CF_TURN_API_TOKEN` | none | Cloudflare TURN relay for calls over the internet |
+| `TURN_URLS`, `TURN_USERNAME`, `TURN_CREDENTIAL` | none | Any other TURN relay |
+| `STUN_URLS` | Cloudflare and Google STUN | Comma-separated STUN servers |
 
 Per-language pay rates (ETB per accepted hour, both speakers together) are in `server/src/config.js`.
 
@@ -127,12 +177,12 @@ You can also try the app in a desktop browser while the server runs: open `http:
 cd server && npm test
 ```
 
-Runs two simulated phones through registration, matching, a call, both approving, upload, quality check, a declined call, a too-short call, licensing, 50/50 payment and a telebirr withdrawal.
+Runs two simulated phones through registration (with profile, topics and consent language), topic-based matching, a call, both approving, upload, quality check, a declined call, a too-short call, licensing, 50/50 payment and a telebirr withdrawal.
 
 ## Not in this test build yet
 
 - **Personal data removal** (beeping out names and numbers) needs Amharic and Oromo speech recognition. It is marked for manual review in the quality check.
-- **Calls only work on the same Wi-Fi.** Calls over mobile data need a TURN server and a server reachable from the internet.
-- **The consent form is a draft** until a lawyer in Ethiopia has reviewed it and it is translated into Amharic and Afaan Oromo.
+- **Internet calls need a TURN relay** (see above); without one, calls between different networks often fail to connect.
+- **The consent form and its translations are drafts** until a native-speaking translator and a lawyer in Ethiopia have reviewed them. The app's own screens are in English for now.
 - **The APK is a debug build**, signed with a debug key. A Play Store release needs a release signing key.
 - The admin console's **License a batch** is a stand-in for a real buyer order.

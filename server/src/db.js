@@ -43,6 +43,15 @@ CREATE TABLE IF NOT EXISTS licenses (
 CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 `);
 
+// migrations for databases created by earlier test builds
+function addCols(table, cols) {
+  const have = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(c => c.name));
+  for (const [name, type] of cols) if (!have.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+}
+addCols('users', [['about', "TEXT DEFAULT ''"], ['personality', "TEXT DEFAULT ''"], ['style', "TEXT DEFAULT ''"], ['topics', "TEXT DEFAULT '[]'"], ['consent_language', "TEXT DEFAULT 'English'"]]);
+addCols('consent_records', [['consent_language', 'TEXT']]);
+addCols('calls', [['topics_json', 'TEXT']]);
+
 export const now = () => new Date().toISOString();
 export function nextId(prefix) {
   const r = db.prepare(`INSERT INTO counters(name,value) VALUES(?,1) ON CONFLICT(name) DO UPDATE SET value=value+1 RETURNING value`).get(prefix);
