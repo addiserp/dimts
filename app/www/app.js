@@ -280,12 +280,12 @@ async function onMsg(m) {
     case 'unqueued': break;
     case 'match': ringStart(); matchScreen(m, 'match'); break;
     case 'incoming': ringStart(); matchScreen(m, 'incoming'); break;
-    case 'ringing': S.call = { id: m.callId, peer: m.peer, language: m.language, topics: m.topics || [], prompts: m.prompts || [], pi: 0 }; ringingScreen(); break;
+    case 'ringing': S.call = { id: m.callId, peer: m.peer, language: m.language, topics: m.topics || [], prompts: m.prompts || [], pi: 0, early: [], ice: fetchIce() }; ringingScreen(); break;
     case 'peer-accepted': if (S.screen === 'match') { const x = $('mwait'); if (x) x.textContent = `${S.call?.peer?.first || 'They'} accepted. Waiting for you…`; } break;
     case 'call-error': releaseMic(); S.call = null; toast(m.error, true); home(); break;
     case 'cancelled': ringStop(); if (S.call?.id === m.callId) { cleanupCall(); releaseMic(); S.call = null; toast({ declined: 'The other person declined', not_accepted: 'Match expired', no_answer: 'No answer', disconnected: 'The other person disconnected', hangup: 'Call cancelled' }[m.reason] || 'Call cancelled', true); await refresh(); home(); } break;
     case 'connect': ringStop(); await startCall(m); break;
-    case 'signal': await onSignal(m.data); break;
+    case 'signal': await onSignal(m); break;
     case 'started': if (S.call?.id === m.callId) { S.call.startedAt = Date.now(); S.call.minSec = m.minCallSec; startRecording(); } break;
     case 'ended': await onEnded(m); break;
     case 'decision': if (S.pending[m.callId]) { S.pending[m.callId].peerDecision = m.decision; if (S.screen === 'post') postScreen(m.callId); } break;
@@ -293,6 +293,11 @@ async function onMsg(m) {
     case 'wallet': toast(m.status === 'completed' ? 'Money sent to your telebirr ✓' : 'Withdrawal failed; the amount was returned to your wallet', m.status !== 'completed'); await refresh(); rerenderTab(); break;
   }
 }
+
+/* ---------------- native call audio (Android app only) ---------------- */
+const isNative = () => !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+async function native(method, opts) { if (!isNative() || !window.Capacitor.nativePromise) return null; try { return await window.Capacitor.nativePromise('CallAudio', method, opts || {}); } catch (e) { console.warn('CallAudio', method, e); return null; } }
+async function fetchIce() { try { return (await api('GET', '/api/ice')).iceServers || []; } catch { return []; } }
 
 /* ---------------- matchmaking and calls ---------------- */
 let mic = null;
@@ -325,7 +330,7 @@ function ringingScreen() {
   $('hx').onclick = () => wsSend({ t: 'hangup', callId: S.call.id });
 }
 function matchScreen(m, kind) {
-  S.call = { id: m.callId, peer: m.peer, language: m.language, topics: m.topics || [], prompts: m.prompts || [], pi: 0 };
+  S.call = { id: m.callId, peer: m.peer, language: m.language, topics: m.topics || [], prompts: m.prompts || [], pi: 0, early: [], ice: fetchIce() };
   const p = m.peer, shared = (m.topics || []);
   show('match', `<div class="hd"><small>${kind === 'match' ? 'Match found' : 'Incoming call'}</small><div class="big">${esc(p.first)}</div><div class="hsub">${esc(m.language)}</div></div><div class="body"><div class="card lift">
     <div class="row" style="justify-content:flex-start;gap:12px"><div class="avatar">${esc((p.first || '?')[0])}</div><div><b>${esc(p.first)}</b> <span class="sub">@${esc(p.username)}</span><div class="sub">${esc(p.dialect || p.language)}${p.region ? ' · ' + esc(p.region) : ''}</div><div class="sub">${p.ageRange ? 'Age ' + esc(p.ageRange) : ''}</div></div></div>
@@ -343,37 +348,92 @@ function matchScreen(m, kind) {
 /* WebRTC over the local Wi-Fi: no STUN/TURN needed, the phones reach each other directly */
 let pendingCands = [];
 async function startCall(m) {
-  const c = S.call && S.call.id === m.callId ? S.call : (S.call = { id: m.callId, peer: {}, language: '', prompts: [], pi: 0 });
-  c.initiator = m.initiator; pendingCands = [];
+  if (!S.call || S.call.id !== m.callId) S.call = { id: m.callId, peer: {}, language: '', prompts: [], pi: 0, early: [] };
+  const c = S.call;
+  c.initiator = m.initiator; c.early = c.early || []; c.pending = [];
   let stream; try { stream = await getMic(); } catch { toast('Microphone not available', true); return wsSend({ t: 'hangup', callId: c.id }); }
   // STUN/TURN from the server: needed when the phones are not on the same Wi-Fi (harmless on a LAN)
-  let iceServers = [];
-  try { iceServers = (await api('GET', '/api/ice')).iceServers || []; } catch {}
+  const iceServers = await (c.ice || fetchIce());
+  if (S.call !== c) return; // call ended while we were getting ready
   const pc = new RTCPeerConnection({ iceServers });
-  c.pc = pc; c.sentMedia = false;
+  c.pc = pc; c.sentMedia = false; c.iceServers = iceServers;
   stream.getTracks().forEach(t => pc.addTrack(t, stream));
-  pc.ontrack = e => { const a = $('remote'); a.srcObject = e.streams[0]; a.play().catch(() => {}); };
+  pc.ontrack = e => {
+    const a = $('remote'); a.srcObject = e.streams[0] || new MediaStream([e.track]); a.volume = 1;
+    a.play().catch(err => { c.playError = String(err && err.name || err); });
+    c.remoteStream = a.srcObject; remoteMeter(c);
+  };
   pc.onicecandidate = e => { if (e.candidate) wsSend({ t: 'signal', callId: c.id, data: { cand: e.candidate } }); };
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'connected' && !c.sentMedia) { c.sentMedia = true; wsSend({ t: 'media', callId: c.id }); }
-    if (pc.connectionState === 'failed') { toast(iceServers.length > 1 ? 'Audio connection failed' : 'Audio could not connect. Over the internet the server needs a TURN relay (see README).', true); wsSend({ t: 'hangup', callId: c.id }); }
+    netLine(c);
+    if (pc.connectionState === 'connected' && !c.sentMedia) { c.sentMedia = true; wsSend({ t: 'media', callId: c.id }); setTimeout(() => sendDiag(c, 'connected+8s'), 8000); }
+    if (pc.connectionState === 'failed') { sendDiag(c, 'failed'); toast(iceServers.length > 1 ? 'Audio connection failed' : 'Audio could not connect. Over the internet the server needs a TURN relay (see README).', true); wsSend({ t: 'hangup', callId: c.id }); }
   };
+  pc.oniceconnectionstatechange = () => netLine(c);
+  c.speaker = true; native('start', { speaker: true });
   callScreen();
   if (c.initiator) { const o = await pc.createOffer(); await pc.setLocalDescription(o); wsSend({ t: 'signal', callId: c.id, data: { sdp: pc.localDescription } }); }
+  // messages that arrived from the other phone before we were ready
+  c.ready = true;
+  while (c.early.length) await applySignal(c, c.early.shift());
+  setTimeout(() => { if (S.call === c && !c.sentMedia) sendDiag(c, 'not-connected-15s'); }, 15000);
   try { const wl = await navigator.wakeLock?.request('screen'); c.wakeLock = wl; } catch {}
 }
-async function onSignal(d) {
-  const pc = S.call?.pc; if (!pc || !d) return;
+async function onSignal(m) {
+  const c = S.call; if (!c || c.id !== m.callId || !m.data) return;
+  if (!c.ready) { c.early = c.early || []; c.early.push(m.data); return; } // keep it until the connection is set up
+  await applySignal(c, m.data);
+}
+async function applySignal(c, d) {
+  const pc = c.pc; if (!pc) return;
   try {
     if (d.sdp) {
       await pc.setRemoteDescription(d.sdp);
-      if (d.sdp.type === 'offer') { const a = await pc.createAnswer(); await pc.setLocalDescription(a); wsSend({ t: 'signal', callId: S.call.id, data: { sdp: pc.localDescription } }); }
-      for (const cand of pendingCands) await pc.addIceCandidate(cand).catch(() => {});
-      pendingCands = [];
+      if (d.sdp.type === 'offer') { const a = await pc.createAnswer(); await pc.setLocalDescription(a); wsSend({ t: 'signal', callId: c.id, data: { sdp: pc.localDescription } }); }
+      for (const cand of c.pending) await pc.addIceCandidate(cand).catch(() => {});
+      c.pending = [];
     } else if (d.cand) {
-      if (pc.remoteDescription) await pc.addIceCandidate(d.cand).catch(() => {}); else pendingCands.push(d.cand);
+      if (pc.remoteDescription) await pc.addIceCandidate(d.cand).catch(() => {}); else c.pending.push(d.cand);
     }
-  } catch (e) { console.error(e); }
+  } catch (e) { console.error(e); c.sigError = String(e && e.message || e); }
+}
+/* what the connection is doing, shown on the call screen and sent to the server for troubleshooting */
+async function stats(c) {
+  const out = { conn: c.pc?.connectionState, ice: c.pc?.iceConnectionState, signaling: c.pc?.signalingState, iceServers: (c.iceServers || []).length, playError: c.playError || null, sigError: c.sigError || null, remoteLevel: c.remoteLevel || 0, speaker: c.speaker, native: isNative() };
+  try {
+    const st = await c.pc.getStats(); const byId = {}; st.forEach(r => byId[r.id] = r);
+    st.forEach(r => {
+      if (r.type === 'candidate-pair' && (r.nominated || r.selected) && r.state === 'succeeded') { const l = byId[r.localCandidateId], rm = byId[r.remoteCandidateId]; out.path = `${l?.candidateType}/${l?.protocol} → ${rm?.candidateType}`; out.rttMs = r.currentRoundTripTime ? Math.round(r.currentRoundTripTime * 1000) : null; }
+      if (r.type === 'outbound-rtp' && r.kind === 'audio') { out.sentBytes = r.bytesSent; out.sentPackets = r.packetsSent; }
+      if (r.type === 'inbound-rtp' && r.kind === 'audio') { out.recvBytes = r.bytesReceived; out.recvPackets = r.packetsReceived; out.lost = r.packetsLost; out.audioLevel = r.audioLevel; }
+      if (r.type === 'local-candidate') (out.localTypes = out.localTypes || {})[r.candidateType] = 1;
+      if (r.type === 'remote-candidate') (out.remoteTypes = out.remoteTypes || {})[r.candidateType] = 1;
+    });
+  } catch {}
+  if (out.localTypes) out.localTypes = Object.keys(out.localTypes).join(','); if (out.remoteTypes) out.remoteTypes = Object.keys(out.remoteTypes).join(',');
+  return out;
+}
+async function sendDiag(c, stage) {
+  if (!c || !c.pc) return;
+  const d = await stats(c); d.stage = stage; c.lastDiag = d;
+  try { await api('POST', `/api/calls/${encodeURIComponent(c.id)}/diag`, d); } catch {}
+}
+function netLine(c) {
+  const el = $('net'); if (!el || S.call !== c) return;
+  const st = c.pc?.connectionState;
+  el.textContent = st === 'connected' ? `Connected${c.path ? ' · ' + c.path : ''}` : st === 'failed' ? 'Audio connection failed' : `Audio: ${st || 'starting'}…`;
+}
+function remoteMeter(c) {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)(); const an = ctx.createAnalyser(); an.fftSize = 256;
+    ctx.createMediaStreamSource(c.remoteStream).connect(an); const buf = new Uint8Array(an.frequencyBinCount); c.remoteCtx = ctx;
+    const loop = () => {
+      if (S.call !== c) return; an.getByteTimeDomainData(buf); let peak = 0; for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+      c.remoteLevel = Math.max(c.remoteLevel * 0.9, peak); const bar = $('rl'); if (bar) bar.style.width = Math.min(100, peak * 2) + '%';
+      requestAnimationFrame(loop);
+    };
+    requestAnimationFrame(loop);
+  } catch {}
 }
 function pickMime() { for (const t of ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4']) if (window.MediaRecorder && MediaRecorder.isTypeSupported(t)) return t; return ''; }
 function startRecording() {
@@ -398,6 +458,9 @@ function callScreen() {
   show('call', `<div class="full callbg"><span class="rec" id="rs">Connecting audio…</span><div class="avatar" style="width:96px;height:96px;font-size:36px;margin:22px auto 10px">${esc((p.first || '?')[0])}</div>
   <h2 style="margin:0">${esc(p.first || '')}</h2><div style="color:#c9d3df;font-size:14px">${esc(c.language || '')}</div>
   <div class="meter" id="mt">${'<i></i>'.repeat(18)}</div><div class="timer" id="tm">0:00</div><div style="color:#c9d3df;font-size:13px;min-height:20px" id="mn"></div>
+  <div style="width:100%;max-width:300px;margin-top:10px;text-align:left"><div style="color:#9aa8b8;font-size:12px">Hearing ${esc(p.first || 'them')}</div><div style="height:6px;background:#ffffff1f;border-radius:3px;overflow:hidden;margin-top:4px"><div id="rl" style="height:100%;width:0;background:#6fd0a0"></div></div>
+  <div id="net" style="color:#9aa8b8;font-size:12px;margin-top:6px">Audio: starting…</div></div>
+  ${isNative() ? `<button type="button" id="spk" style="margin-top:12px;background:none;border:1.5px solid #ffffff40;color:#fff;border-radius:99px;padding:8px 16px;min-height:40px;font-size:13.5px;cursor:pointer">Loudspeaker on</button>` : ''}
   ${c.prompts && c.prompts.length ? `<div class="prompt" id="pr"></div>` : ''}
   <div style="width:100%;max-width:280px;margin-top:22px"><button class="btn b-end" id="hu">End call</button></div>
   <p style="color:#9aa8b8;font-size:12.5px;margin-top:16px;max-width:300px">Keep the screen on and the app open during the call.</p></div>`);
@@ -405,10 +468,12 @@ function callScreen() {
     box.innerHTML = `<small>${esc(q.topic)} · idea ${c.pi % c.prompts.length + 1} of ${c.prompts.length}</small><p>${esc(q.text)}</p>${q.local ? `<p class="loc">${esc(q.local)}</p>` : ''}<button type="button" id="np">Next idea</button>`;
     $('np').onclick = () => { c.pi++; drawPrompt(); }; };
   drawPrompt();
+  const spk = $('spk'); if (spk) spk.onclick = async () => { c.speaker = !c.speaker; spk.textContent = c.speaker ? 'Loudspeaker on' : 'Earpiece'; await native('setSpeaker', { on: c.speaker }); };
   $('hu').onclick = () => { if (S.call && S.call.startedAt && (Date.now() - S.call.startedAt) / 1000 < (S.call.minSec || 0) && !S.call.confirmEnd) { S.call.confirmEnd = true; $('mn').textContent = 'Shorter than the minimum: this call will not be paid. Tap End call again to end.'; return; } wsSend({ t: 'hangup', callId: c.id }); };
   clearInterval(tick);
   tick = setInterval(() => {
     const cc = S.call; if (!cc || S.screen !== 'call') return clearInterval(tick);
+    if (cc.pc && cc.pc.connectionState === 'connected' && !cc.path && !cc.statsBusy) { cc.statsBusy = true; stats(cc).then(d => { cc.path = d.path; cc.statsBusy = false; netLine(cc); }); }
     if (cc.startedAt) {
       const s = (Date.now() - cc.startedAt) / 1000; $('tm').textContent = mmss(s);
       $('rs').textContent = 'Recording your voice only';
@@ -429,11 +494,14 @@ function cleanupCall() {
   if (!c) return;
   try { c.pc && c.pc.close(); } catch {} c.pc = null;
   try { c.meterCtx && c.meterCtx.close(); } catch {}
+  try { c.remoteCtx && c.remoteCtx.close(); } catch {}
+  native('stop');
   try { c.wakeLock && c.wakeLock.release(); } catch {}
   const a = $('remote'); a.srcObject = null;
 }
 async function onEnded(m) {
   if (!S.call || S.call.id !== m.callId) return;
+  await sendDiag(S.call, 'end');
   const rec = await stopRecording();
   cleanupCall(); releaseMic();
   const c = S.call; S.call = null;
@@ -442,7 +510,7 @@ async function onEnded(m) {
     memRecs[m.callId] = item; await idb.put(m.callId, item);
     approveScreen({ callId: m.callId, durationSec: m.durationSec, estimate: m.estimate, peer: c.peer, language: c.language });
   } else {
-    toast(m.status === 'too_short' ? `Call ended before the ${mmss(m.minCallSec)} minimum, so it is not recorded for sale.` : m.reason === 'no_media' ? 'Audio could not connect between the phones.' : 'Call ended', m.status !== 'awaiting');
+    toast(m.status === 'too_short' ? `Call ended before the ${mmss(m.minCallSec)} minimum, so it is not recorded for sale.` : m.reason === 'no_media' ? 'Audio could not connect between the phones. A connection report was sent to the server.' : 'Call ended', m.status !== 'awaiting');
     await refresh(); home();
   }
 }
